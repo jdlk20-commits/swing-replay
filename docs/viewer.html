@@ -15,7 +15,10 @@
   #seekwrap { background: #121a16; }
   #list button { min-width: 44px; }
   .panel .tag { position: absolute; top: 10px; left: 10px; background: #000a; padding: 5px 12px; border-radius: 99px; font-weight: 600; font-size: 15px; }
-  .panel.empty { display: none; }
+  .panel .wait { position: absolute; color: #6f8478; font-size: 18px; display: none; }
+  .panel.empty video { visibility: hidden; }
+  .panel.empty .wait { display: block; }
+  @media (orientation: portrait) { #stage { flex-direction: column; } }   /* 세로로 들면 위아래로 */
   #intro { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; background: #0d1512; text-align: center; padding: 24px; }
   #intro .big { font-size: 96px; font-weight: 800; letter-spacing: 12px; color: #5fd38d; }
   #intro .sub { color: #9db3a6; font-size: 18px; line-height: 1.5; }
@@ -33,8 +36,8 @@
 </head>
 <body>
 <div id="stage">
-  <div class="panel empty" id="p-side"><video id="v-side" muted playsinline></video><span class="tag">측면</span></div>
-  <div class="panel empty" id="p-front"><video id="v-front" muted playsinline></video><span class="tag">정면</span></div>
+  <div class="panel empty" id="p-side"><video id="v-side" muted playsinline></video><span class="tag">측면</span><span class="wait">측면 영상 없음</span></div>
+  <div class="panel empty" id="p-front"><video id="v-front" muted playsinline></video><span class="tag">정면</span><span class="wait">정면 영상 없음</span></div>
   <div id="intro">
     <div class="sub">연결 코드</div>
     <div class="big" id="bigcode">····</div>
