@@ -14,6 +14,8 @@
   #seek { display: block; width: calc(100% - 24px); margin: 8px 12px 0; height: 28px; accent-color: #5fd38d; }
   #seekwrap { background: #121a16; }
   #list button { min-width: 44px; }
+  #zoommenu { position: fixed; display: none; gap: 6px; padding: 8px; border-radius: 14px; background: #121a16; box-shadow: 0 4px 20px #000a; z-index: 5; }
+  #zoommenu.show { display: flex; }
   .panel .tag { position: absolute; top: 10px; left: 10px; background: #000a; padding: 5px 12px; border-radius: 99px; font-weight: 600; font-size: 15px; }
   .panel .wait { position: absolute; color: #6f8478; font-size: 18px; display: none; }
   .panel.empty video { visibility: hidden; }
@@ -44,6 +46,7 @@
     <div class="sub" id="introsub">핸드폰에서 같은 주소를 열고 이 코드를 입력하세요.<br>공을 치면 여기에 자동으로 재생됩니다.</div>
   </div>
 </div>
+<div id="zoommenu"></div>
 <div id="seekwrap"><input id="seek" type="range" min="0" max="1000" value="0"></div>
 <div id="bar">
   <div id="list"></div>
@@ -282,8 +285,8 @@ for (const r of ROLES) vids[r].addEventListener('seeked', () => {
 });
 
 // 꽉 차게 / 확대 + 드래그로 보고 싶은 부분 옮기기
-const ZOOMS = [1, 1.5, 2, 3];
-let zoom = 1;
+const ZOOMS = [1, 1.5, 1.75, 2, 3];
+const zooms = { side: 1, front: 1 };   // 화면별 확대 배율
 let fill = localStorage.swingFill !== '0';   // 기본: 여백 없이 칸을 꽉 채운다
 const pan = { side: { x: 0, y: 0 }, front: { x: 0, y: 0 } };
 function applyPan(r) {
@@ -291,7 +294,7 @@ function applyPan(r) {
   if (!W || !H) return;
   const ar = v.videoWidth && v.videoHeight ? v.videoWidth / v.videoHeight : W / H;
   const cw = Math.min(W, H * ar), ch = Math.min(H, W / ar);          // 여백 포함으로 맞췄을 때의 영상 크기
-  const z = (fill ? Math.max(W / cw, H / ch) : 1) * zoom;
+  const z = (fill ? Math.max(W / cw, H / ch) : 1) * zooms[r];
   const mx = Math.max(0, (cw * z - W) / 2), my = Math.max(0, (ch * z - H) / 2);
   pan[r].x = Math.min(mx, Math.max(-mx, pan[r].x));
   pan[r].y = Math.min(my, Math.max(-my, pan[r].y));
@@ -300,11 +303,37 @@ function applyPan(r) {
   el.style.setProperty('--y', pan[r].y + 'px');
 }
 const applyAll = () => { for (const r of ROLES) applyPan(r); };
+function showZoom() {
+  const m = Math.max(zooms.side, zooms.front);
+  $('#zoom').textContent = `확대 ${+m.toFixed(1)}x`;
+  $('#zoom').classList.toggle('on', m > 1.01);
+  document.querySelectorAll('#zoommenu button').forEach((b) => b.classList.toggle('on', Math.abs(+b.dataset.z - m) < 0.01));
+}
+// (cx, cy): 화면 칸 중심에서 잰 손가락 위치 — 그 지점이 제자리에 있도록 확대한다
+function setZoom(r, z1, cx = 0, cy = 0) {
+  z1 = Math.min(5, Math.max(1, z1));
+  const k = z1 / zooms[r];
+  pan[r].x = cx - (cx - pan[r].x) * k;
+  pan[r].y = cy - (cy - pan[r].y) * k;
+  zooms[r] = z1;
+  applyPan(r);
+  showZoom();
+}
+// "확대" 버튼을 누르면 배율 목록이 뜨고, 원하는 배율을 눌러서 고른다
+for (const z of ZOOMS) {
+  const b = document.createElement('button');
+  b.textContent = z + 'x';
+  b.dataset.z = z;
+  b.onclick = () => { for (const r of ROLES) setZoom(r, z); $('#zoommenu').classList.remove('show'); };
+  $('#zoommenu').appendChild(b);
+}
 $('#zoom').onclick = () => {
-  zoom = ZOOMS[(ZOOMS.indexOf(zoom) + 1) % ZOOMS.length];
-  $('#zoom').textContent = `확대 ${zoom}x`;
-  $('#zoom').classList.toggle('on', zoom > 1);
-  applyAll();
+  const menu = $('#zoommenu'), box = $('#zoom').getBoundingClientRect();
+  if (menu.classList.toggle('show')) {
+    menu.style.bottom = (window.innerHeight - box.top + 8) + 'px';
+    menu.style.right = Math.max(8, window.innerWidth - box.right) + 'px';
+    showZoom();
+  }
 };
 function showFill() { $('#fill').classList.toggle('on', fill); applyAll(); }
 $('#fill').onclick = () => { fill = !fill; localStorage.swingFill = fill ? '1' : '0'; showFill(); };
@@ -326,17 +355,43 @@ for (const ev of ['fullscreenchange', 'webkitfullscreenchange']) document.addEve
   $('#fs').classList.toggle('on', !!(document.fullscreenElement || document.webkitFullscreenElement));
   applyAll();
 });
+// 터치: 한 손가락으로 끌면 이동, 두 손가락으로 벌리면 자유 확대
 for (const r of ROLES) {
   const el = panels[r];
-  let last = null;
-  el.addEventListener('pointerdown', (e) => { last = { x: e.clientX, y: e.clientY }; el.setPointerCapture(e.pointerId); });
-  el.addEventListener('pointermove', (e) => {
-    if (!last) return;
-    pan[r].x += e.clientX - last.x; pan[r].y += e.clientY - last.y;
-    last = { x: e.clientX, y: e.clientY };
-    applyPan(r);
+  const pts = new Map();
+  let tap = null, pinch = null;
+  const center = (x, y) => { const b = el.getBoundingClientRect(); return { x: x - b.left - b.width / 2, y: y - b.top - b.height / 2 }; };
+  const two = () => { const [a, c] = [...pts.values()]; return { x: (a.x + c.x) / 2, y: (a.y + c.y) / 2, d: Math.hypot(a.x - c.x, a.y - c.y) || 1 }; };
+  el.addEventListener('pointerdown', (e) => {
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    try { el.setPointerCapture(e.pointerId); } catch {}
+    if (pts.size === 1) tap = { t: performance.now(), moved: 0 };
+    else { tap = null; pinch = { d: two().d, zoom: zooms[r] }; }
   });
-  const end = () => { last = null; };
+  el.addEventListener('pointermove', (e) => {
+    const p = pts.get(e.pointerId);
+    if (!p) return;
+    if (pts.size === 1) {
+      const dx = e.clientX - p.x, dy = e.clientY - p.y;
+      pan[r].x += dx; pan[r].y += dy;
+      if (tap) tap.moved += Math.abs(dx) + Math.abs(dy);
+      p.x = e.clientX; p.y = e.clientY;
+      applyPan(r);
+    } else if (pts.size === 2 && pinch) {
+      const before = two();
+      p.x = e.clientX; p.y = e.clientY;
+      const now = two();
+      pan[r].x += now.x - before.x; pan[r].y += now.y - before.y;
+      const c = center(now.x, now.y);
+      setZoom(r, pinch.zoom * now.d / pinch.d, c.x, c.y);
+    }
+  });
+  const end = (e) => {
+    if (!pts.delete(e.pointerId)) return;
+    if (pts.size < 2) pinch = null;
+    if (e.type === 'pointerup' && tap && tap.moved < 10) $('#zoommenu').classList.remove('show');   // 영상을 톡 누르면 배율 목록 닫기
+    tap = null;
+  };
   el.addEventListener('pointerup', end);
   el.addEventListener('pointercancel', end);
 }
