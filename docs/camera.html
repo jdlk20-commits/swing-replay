@@ -132,7 +132,7 @@ function pickMime() {
 // 녹화기 두 개를 6초 엇갈리게 계속 돌려서, 언제 공을 쳐도 임팩트 이전 화면이 남아 있게 한다
 function newRec() {
   const r = { chunks: [], startedAt: performance.now() };
-  r.rec = new MediaRecorder(vstream, { ...(mime ? { mimeType: mime } : {}), videoBitsPerSecond: 5_000_000 });
+  r.rec = new MediaRecorder(vstream, { ...(mime ? { mimeType: mime } : {}), videoBitsPerSecond: 5_000_000, videoKeyFrameIntervalDuration: 500 });   // 키프레임을 자주 넣어 패드에서 끌어 볼 때 빠르게
   r.rec.ondataavailable = (e) => { if (e.data.size) r.chunks.push(e.data); };
   r.rec.onstart = () => { r.startedAt = performance.now(); };
   r.rec.start();

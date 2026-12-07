@@ -55,9 +55,11 @@
   <button data-rate="0.5">0.5x</button>
   <button data-rate="0.25">0.25x</button>
   <button id="pause">⏸</button>
+  <button id="fill">꽉 차게</button>
   <button id="zoom">확대 1x</button>
   <button id="mirror">좌우반전</button>
   <button id="manual">수동 촬영</button>
+  <button id="fs">전체화면</button>
 </div>
 
 <script src="peerjs.min.js"></script>
@@ -196,6 +198,7 @@ async function select(id) {
     panels[role].classList.remove('empty');
   }
   $('#stage').classList.add('has');
+  applyAll();
   restart();
 }
 
@@ -204,6 +207,7 @@ function restart() {
   for (const role of ROLES) {
     if (impact[role] == null) continue;
     const v = vids[role];
+    want[role] = null;
     v.playbackRate = rate;
     v.currentTime = Math.max(0, impact[role] - PRE);
     if (!paused) v.play().catch(() => {});
@@ -260,27 +264,68 @@ $('#seek').oninput = (e) => {
   if (!cur) return;
   if (!paused) setPaused(true);
   const f = e.target.value / 1000;
-  for (const r of ROLES) if (impact[r] != null) vids[r].currentTime = Math.max(0, impact[r] - PRE + f * (PRE + POST));
+  for (const r of ROLES) if (impact[r] != null) seekTo(r, Math.max(0, impact[r] - PRE + f * (PRE + POST)));
 };
+// 끄는 동안에도 화면이 따라오게: 앞선 이동이 끝나는 즉시 가장 최근 위치로 다시 이동한다
+const want = { side: null, front: null };
+function seekTo(r, t) {
+  const v = vids[r];
+  if (v.seeking) { want[r] = t; return; }
+  want[r] = null;
+  v.currentTime = t;
+}
+for (const r of ROLES) vids[r].addEventListener('seeked', () => {
+  if (want[r] == null) return;
+  const t = want[r];
+  want[r] = null;
+  vids[r].currentTime = t;
+});
 
-// 확대 + 드래그로 보고 싶은 부분 옮기기
+// 꽉 차게 / 확대 + 드래그로 보고 싶은 부분 옮기기
 const ZOOMS = [1, 1.5, 2, 3];
 let zoom = 1;
+let fill = localStorage.swingFill !== '0';   // 기본: 여백 없이 칸을 꽉 채운다
 const pan = { side: { x: 0, y: 0 }, front: { x: 0, y: 0 } };
 function applyPan(r) {
-  const el = panels[r], mx = (zoom - 1) / 2 * el.clientWidth, my = (zoom - 1) / 2 * el.clientHeight;
+  const el = panels[r], v = vids[r], W = el.clientWidth, H = el.clientHeight;
+  if (!W || !H) return;
+  const ar = v.videoWidth && v.videoHeight ? v.videoWidth / v.videoHeight : W / H;
+  const cw = Math.min(W, H * ar), ch = Math.min(H, W / ar);          // 여백 포함으로 맞췄을 때의 영상 크기
+  const z = (fill ? Math.max(W / cw, H / ch) : 1) * zoom;
+  const mx = Math.max(0, (cw * z - W) / 2), my = Math.max(0, (ch * z - H) / 2);
   pan[r].x = Math.min(mx, Math.max(-mx, pan[r].x));
   pan[r].y = Math.min(my, Math.max(-my, pan[r].y));
-  el.style.setProperty('--z', zoom);
+  el.style.setProperty('--z', z);
   el.style.setProperty('--x', pan[r].x + 'px');
   el.style.setProperty('--y', pan[r].y + 'px');
 }
+const applyAll = () => { for (const r of ROLES) applyPan(r); };
 $('#zoom').onclick = () => {
   zoom = ZOOMS[(ZOOMS.indexOf(zoom) + 1) % ZOOMS.length];
   $('#zoom').textContent = `확대 ${zoom}x`;
   $('#zoom').classList.toggle('on', zoom > 1);
-  for (const r of ROLES) applyPan(r);
+  applyAll();
 };
+function showFill() { $('#fill').classList.toggle('on', fill); applyAll(); }
+$('#fill').onclick = () => { fill = !fill; localStorage.swingFill = fill ? '1' : '0'; showFill(); };
+showFill();
+window.addEventListener('resize', applyAll);
+
+// 전체화면 (주소창 숨기기)
+$('#fs').onclick = async () => {
+  const d = document, el = d.documentElement;
+  try {
+    if (d.fullscreenElement || d.webkitFullscreenElement) await (d.exitFullscreen || d.webkitExitFullscreen).call(d);
+    else {
+      await (el.requestFullscreen || el.webkitRequestFullscreen).call(el);
+      try { await screen.orientation.lock('landscape'); } catch {}
+    }
+  } catch {}
+};
+for (const ev of ['fullscreenchange', 'webkitfullscreenchange']) document.addEventListener(ev, () => {
+  $('#fs').classList.toggle('on', !!(document.fullscreenElement || document.webkitFullscreenElement));
+  applyAll();
+});
 for (const r of ROLES) {
   const el = panels[r];
   let last = null;
