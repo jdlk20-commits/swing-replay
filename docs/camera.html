@@ -6,7 +6,7 @@
 <title>스윙 카메라</title>
 <style>
   html, body { margin: 0; height: 100%; background: #000; color: #fff; font-family: -apple-system, system-ui, sans-serif; overflow: hidden; }
-  #pv { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+  #pv { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; }
   #top { position: fixed; top: 0; left: 0; right: 0; padding: calc(env(safe-area-inset-top) + 12px) 16px 12px; display: flex; justify-content: space-between; align-items: center; background: linear-gradient(#000a, #0000); font-size: 18px; font-weight: 600; }
   #role { background: #2f7d4f; padding: 6px 14px; border-radius: 99px; }
   #net { color: #ff8f8f; }
@@ -17,7 +17,9 @@
   #lvl { height: 100%; width: 0; background: #5fd38d; }
   #thr { position: absolute; top: 0; bottom: 0; width: 3px; background: #ffd24a; }
   .row { display: flex; align-items: center; gap: 10px; font-size: 14px; }
-  .row input { flex: 1; }
+  .row input, .row select { flex: 1; min-width: 0; }
+  .row select { font: inherit; padding: 10px; border-radius: 10px; border: 0; background: #fff2; color: #fff; }
+  .row select option { color: #000; }
   button { font: inherit; font-weight: 600; border: 0; border-radius: 12px; padding: 12px 16px; background: #fff2; color: #fff; }
   #startwrap { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; background: #0d1512; padding: 24px; text-align: center; }
   #codein { font: inherit; font-size: 40px; font-weight: 800; letter-spacing: 10px; text-align: center; width: 220px; padding: 12px; border-radius: 14px; border: 2px solid #2f7d4f; background: #000; color: #5fd38d; }
@@ -35,6 +37,8 @@
   <div id="st">대기 중</div>
   <div id="meter"><div id="lvl"></div><div id="thr"></div></div>
   <div class="row"><span>민감</span><input id="sens" type="range" min="0.05" max="1" step="0.01"><span>둔감</span></div>
+  <div class="row"><span>카메라</span><select id="camsel"></select></div>
+  <div class="row" id="zoomrow" style="display:none"><span>줌</span><input id="zoom" type="range"><span id="zoomv"></span></div>
   <button id="test">테스트 촬영</button>
 </div>
 <div id="startwrap">
@@ -42,7 +46,7 @@
   <div style="color:#9db3a6">패드에 표시된 연결 코드</div>
   <input id="codein" inputmode="numeric" maxlength="4" placeholder="0000">
   <button id="start">카메라 시작</button>
-  <div style="color:#9db3a6">화면이 나를 향하게 세워 두세요.<br>공 맞는 소리가 나면 자동으로 저장됩니다.</div>
+  <div style="color:#9db3a6">뒷면 카메라가 나를 향하게 세워 두세요.<br>공 맞는 소리가 나면 자동으로 저장됩니다.</div>
   <div id="err"></div>
 </div>
 
@@ -69,7 +73,8 @@ const showThr = () => ($('#thr').style.left = `calc(${threshold * 100}% - 1px)`)
 showThr();
 $('#sens').oninput = (e) => { threshold = +e.target.value; localStorage.swingThreshold = threshold; showThr(); };
 
-let vstream, mime, recs = [], capturing = false, lastDetect = 0, cap = null;
+let vstream, vtrack, mime, recs = [], capturing = false, lastDetect = 0, cap = null;
+const VIDEO = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60 } };
 let code, peer, conn, dialedAt = 0, sendQ = Promise.resolve();
 
 function status(t) { $('#st').textContent = t; }
@@ -148,7 +153,7 @@ function onTrigger(shotId) {
 }
 
 function capture(remoteId) {
-  if (capturing || !vstream) return;
+  if (capturing || !recs.length) return;
   capturing = true;
   lastDetect = performance.now();
   const c = (cap = { impactAt: performance.now(), id: remoteId || null });
@@ -173,6 +178,69 @@ function capture(remoteId) {
   }, POST_MS);
 }
 
+/* ───────── 카메라(렌즈) 선택과 줌 ───────── */
+async function listCams(currentId) {
+  const sel = $('#camsel');
+  const cams = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+  sel.innerHTML = '';
+  cams.forEach((d, i) => {
+    const o = document.createElement('option');
+    o.value = d.deviceId;
+    o.textContent = d.label || `카메라 ${i + 1}`;
+    sel.appendChild(o);
+  });
+  if (currentId) sel.value = currentId;
+}
+
+async function useVideoTrack(track) {
+  vtrack = track;
+  vstream = new MediaStream([track]);
+  $('#pv').srcObject = vstream;
+  const s = track.getSettings ? track.getSettings() : {};
+  const selfie = s.facingMode ? s.facingMode === 'user' : /front|user|전면/i.test(track.label);
+  $('#pv').style.transform = selfie ? 'scaleX(-1)' : 'none';   // 셀카일 때만 거울처럼 보이게
+  if (s.deviceId) localStorage.swingCam = s.deviceId;
+
+  const caps = track.getCapabilities ? track.getCapabilities() : {};
+  const z = caps.zoom;
+  if (z && z.max > z.min) {
+    const el = $('#zoom');
+    el.min = z.min; el.max = z.max; el.step = z.step || 0.1; el.value = s.zoom || z.min;
+    $('#zoomv').textContent = (+el.value).toFixed(1) + 'x';
+    $('#zoomrow').style.display = 'flex';
+  } else {
+    $('#zoomrow').style.display = 'none';
+  }
+  await listCams(s.deviceId);
+  recs = [newRec()];
+}
+
+async function switchCam(id) {
+  if (capturing) { $('#camsel').value = localStorage.swingCam || ''; return; }
+  status('카메라 전환 중…');
+  recs.forEach(discard);
+  recs = [];
+  if (vtrack) vtrack.stop();
+  try {
+    const st = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: id }, ...VIDEO } });
+    await useVideoTrack(st.getVideoTracks()[0]);
+    status('대기 중');
+  } catch (e) {
+    try {
+      const st = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, ...VIDEO } });
+      await useVideoTrack(st.getVideoTracks()[0]);
+      status('그 카메라는 열 수 없어 기본 카메라로 돌아왔습니다');
+    } catch (e2) {
+      status('카메라를 열 수 없습니다 — 새로고침 해 주세요');
+    }
+  }
+}
+$('#camsel').onchange = (e) => switchCam(e.target.value);
+$('#zoom').oninput = async (e) => {
+  $('#zoomv').textContent = (+e.target.value).toFixed(1) + 'x';
+  try { await vtrack.applyConstraints({ advanced: [{ zoom: +e.target.value }] }); } catch {}
+};
+
 async function start() {
   $('#err').textContent = '';
   code = $('#codein').value.trim();
@@ -180,12 +248,16 @@ async function start() {
   localStorage.swingCode = code;
   try {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('카메라를 쓸 수 없습니다. 주소가 https:// 로 시작하는지 확인하세요.');
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60 } },
-      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-    });
-    $('#pv').srcObject = stream;
-    vstream = new MediaStream(stream.getVideoTracks());
+    const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+    const rear = { facingMode: { ideal: 'environment' }, ...VIDEO };   // 기본은 뒷면 카메라
+    const saved = localStorage.swingCam;
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: saved ? { deviceId: { exact: saved }, ...VIDEO } : rear, audio });
+    } catch (e) {
+      if (!saved) throw e;
+      stream = await navigator.mediaDevices.getUserMedia({ video: rear, audio });
+    }
     mime = pickMime();
 
     // 소리 크기 측정
@@ -193,7 +265,7 @@ async function start() {
     await ctx.resume();
     const an = ctx.createAnalyser();
     an.fftSize = 2048;
-    ctx.createMediaStreamSource(stream).connect(an);
+    ctx.createMediaStreamSource(new MediaStream(stream.getAudioTracks())).connect(an);
     const buf = new Float32Array(an.fftSize);
     let shown = 0;
     setInterval(() => {
@@ -206,7 +278,7 @@ async function start() {
       if (peak >= threshold && !capturing && performance.now() - lastDetect > REFRACT_MS) capture(null);
     }, 15);
 
-    recs = [newRec()];
+    await useVideoTrack(stream.getVideoTracks()[0]);
     setInterval(tick, 250);
 
     $('#startwrap').style.display = 'none';
