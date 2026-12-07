@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>스윙 재생 화면</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; font-family: -apple-system, system-ui, sans-serif; overflow: hidden; }
+  body { display: flex; flex-direction: column; }
+  #stage { flex: 1; min-height: 0; display: flex; gap: 4px; position: relative; }
+  .panel { flex: 1; min-width: 0; position: relative; background: #0b0f0d; display: flex; align-items: center; justify-content: center; }
+  .panel video { width: 100%; height: 100%; object-fit: contain; }
+  .panel.mirror video { transform: scaleX(-1); }
+  .panel .tag { position: absolute; top: 10px; left: 10px; background: #000a; padding: 5px 12px; border-radius: 99px; font-weight: 600; font-size: 15px; }
+  .panel.empty { display: none; }
+  #intro { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; background: #0d1512; text-align: center; padding: 24px; }
+  #intro .big { font-size: 96px; font-weight: 800; letter-spacing: 12px; color: #5fd38d; }
+  #intro .sub { color: #9db3a6; font-size: 18px; line-height: 1.5; }
+  #stage.has #intro { display: none; }
+  #bar { display: flex; align-items: center; gap: 8px; padding: 10px 12px calc(env(safe-area-inset-bottom) + 10px); background: #121a16; flex-wrap: wrap; }
+  button { font: inherit; font-size: 16px; font-weight: 600; border: 0; border-radius: 10px; padding: 10px 14px; background: #24332b; color: #fff; }
+  button.on { background: #2f7d4f; }
+  #list { display: flex; gap: 6px; }
+  .sp { flex: 1; }
+  .cam { font-size: 14px; color: #6f8478; }
+  .cam.on { color: #5fd38d; }
+  #code { font-size: 14px; color: #9db3a6; }
+  #code.off { color: #ff8f8f; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div class="panel empty" id="p-side"><video id="v-side" muted playsinline></video><span class="tag">측면</span></div>
+  <div class="panel empty" id="p-front"><video id="v-front" muted playsinline></video><span class="tag">정면</span></div>
+  <div id="intro">
+    <div class="sub">연결 코드</div>
+    <div class="big" id="bigcode">····</div>
+    <div class="sub" id="introsub">핸드폰에서 같은 주소를 열고 이 코드를 입력하세요.<br>공을 치면 여기에 자동으로 재생됩니다.</div>
+  </div>
+</div>
+<div id="bar">
+  <div id="list"></div>
+  <span class="sp"></span>
+  <span id="code"></span>
+  <span class="cam" id="c-side">● 측면</span>
+  <span class="cam" id="c-front">● 정면</span>
+  <button data-rate="1">1x</button>
+  <button data-rate="0.5">0.5x</button>
+  <button data-rate="0.25">0.25x</button>
+  <button id="pause">⏸</button>
+  <button id="mirror">좌우반전</button>
+  <button id="manual">수동 촬영</button>
+</div>
+
+<script src="peerjs.min.js"></script>
+<script>
+const $ = (s) => document.querySelector(s);
+const ROLES = ['side', 'front'];
+const PREFIX = 'swingreplay-';
+const MAX_SHOTS = 5;          // 보관할 스윙 개수
+const TRIGGER_GAP = 3000;     // 이 시간(ms) 안의 감지는 같은 스윙으로 취급
+const PRE = 2.5, POST = 2.0, HOLD_MS = 800; // 임팩트 기준 재생 구간(초)과 반복 사이 멈춤
+
+const vids = { side: $('#v-side'), front: $('#v-front') };
+const panels = { side: $('#p-side'), front: $('#p-front') };
+const impact = { side: null, front: null };
+let shots = [];               // 오래된 것 → 최신. {id, time, clips:{role:{impact,url}}}
+let cur = null, token = 0, paused = false, doneAt = 0;
+let rate = +localStorage.swingRate || 0.5;
+let mirror = localStorage.swingMirror === '1';
+
+/* ───────── 연결 (패드가 중심, 핸드폰들이 코드로 접속) ───────── */
+const newCode = () => String(Math.floor(1000 + Math.random() * 9000));
+let code = /^\d{4}$/.test(localStorage.swingCode) ? localStorage.swingCode : newCode();
+let peer, idRetry = 0, lastTrigger = 0, currentId = null;
+const conns = new Map();      // conn → {role, rx}
+
+function showNet(ok, note) {
+  $('#bigcode').textContent = ok ? code : '····';
+  $('#code').textContent = ok ? `코드 ${code}` : (note || '연결 중…');
+  $('#code').className = ok ? '' : 'off';
+  if (!ok && note) $('#introsub').textContent = note;
+}
+function showCams() {
+  const on = {};
+  for (const [c, st] of conns) if (c.open && st.role) on[st.role] = true;
+  for (const r of ROLES) $('#c-' + r).classList.toggle('on', !!on[r]);
+}
+
+function openPeer() {
+  showNet(false);
+  peer = new Peer(PREFIX + code);
+  peer.on('open', () => { idRetry = 0; localStorage.swingCode = code; showNet(true); });
+  peer.on('disconnected', () => {
+    showNet(false, '인터넷 연결을 확인하세요');
+    setTimeout(() => { if (!peer.destroyed) peer.reconnect(); }, 2000);
+  });
+  peer.on('error', (e) => {
+    if (e.type === 'unavailable-id') {
+      // 새로고침 직후에는 이전 코드가 잠깐 남아 있을 수 있어 몇 번 더 시도한 뒤 새 코드를 쓴다
+      peer.destroy();
+      if (++idRetry > 3) { code = newCode(); idRetry = 0; }
+      setTimeout(openPeer, 2000);
+    } else if (['network', 'server-error', 'socket-error', 'socket-closed'].includes(e.type)) {
+      showNet(false, '인터넷 연결을 확인하세요');
+    }
+  });
+  peer.on('connection', (conn) => {
+    const st = { role: null, rx: null };
+    conns.set(conn, st);
+    conn.on('data', (d) => onData(conn, st, d));
+    const gone = () => { conns.delete(conn); showCams(); };
+    conn.on('close', gone);
+    conn.on('error', gone);
+  });
+}
+
+function onData(conn, st, d) {
+  if (d instanceof ArrayBuffer || ArrayBuffer.isView(d)) {
+    if (st.rx) st.rx.parts.push(d);
+    return;
+  }
+  if (!d || typeof d !== 'object') return;
+  if (d.t === 'hello' && ROLES.includes(d.role)) {
+    st.role = d.role;
+    for (const [c, s] of conns) if (c !== conn && s.role === d.role) { conns.delete(c); try { c.close(); } catch {} }
+    showCams();
+  } else if (d.t === 'trigger') {
+    trigger(conn);
+  } else if (d.t === 'clip') {
+    st.rx = { meta: d, parts: [] };
+  } else if (d.t === 'end' && st.rx) {
+    const { meta, parts } = st.rx;
+    st.rx = null;
+    if (ROLES.includes(meta.role)) addClip(meta, new Blob(parts, { type: meta.mime || 'video/mp4' }));
+  }
+}
+
+// 촬영 신호: 한 대가 감지하면 모든 카메라가 같이 저장
+function trigger(from) {
+  const now = Date.now();
+  if (now - lastTrigger > TRIGGER_GAP) {
+    lastTrigger = now;
+    currentId = now.toString(36);
+    for (const c of conns.keys()) if (c.open) c.send({ t: 'trigger', shotId: currentId });
+  } else if (from && from.open) {
+    from.send({ t: 'trigger', shotId: currentId });
+  }
+}
+
+function addClip(meta, blob) {
+  const id = String(meta.shotId);
+  let shot = shots.find((s) => s.id === id);
+  if (!shot) {
+    shot = { id, time: Date.now(), clips: {} };
+    shots.push(shot);
+    while (shots.length > MAX_SHOTS) {           // 오래된 스윙 삭제
+      const old = shots.shift();
+      for (const c of Object.values(old.clips)) URL.revokeObjectURL(c.url);
+    }
+  }
+  if (shot.clips[meta.role]) URL.revokeObjectURL(shot.clips[meta.role].url);
+  shot.clips[meta.role] = { impact: Math.max(0, +meta.impact || 0) / 1000, url: URL.createObjectURL(blob) };
+  select(id);                                    // 새 스윙이 오면 바로 그 스윙으로
+}
+
+/* ───────── 재생 ───────── */
+async function select(id) {
+  const shot = shots.find((s) => s.id === id);
+  if (!shot) return;
+  cur = id;
+  const t = ++token;
+  renderList();
+  for (const role of ROLES) {
+    const v = vids[role], clip = shot.clips[role];
+    if (!clip) {
+      impact[role] = null;
+      if (v.dataset.url) { v.pause(); v.removeAttribute('src'); v.load(); v.dataset.url = ''; }
+      panels[role].classList.add('empty');
+      continue;
+    }
+    if (v.dataset.url !== clip.url) {
+      await new Promise((r) => { v.onloadedmetadata = r; v.onerror = r; v.src = clip.url; });
+      if (t !== token) return;
+      v.dataset.url = clip.url;
+    }
+    impact[role] = clip.impact;
+    panels[role].classList.remove('empty');
+  }
+  $('#stage').classList.add('has');
+  restart();
+}
+
+function restart() {
+  doneAt = 0;
+  for (const role of ROLES) {
+    if (impact[role] == null) continue;
+    const v = vids[role];
+    v.playbackRate = rate;
+    v.currentTime = Math.max(0, impact[role] - PRE);
+    if (!paused) v.play().catch(() => {});
+  }
+}
+
+// 두 화면을 같은 구간으로 맞춰 반복 재생
+setInterval(() => {
+  if (paused || !cur) return;
+  let active = 0, playing = 0;
+  for (const role of ROLES) {
+    if (impact[role] == null) continue;
+    active++;
+    const v = vids[role];
+    if (!v.seeking && (v.ended || v.currentTime >= impact[role] + POST)) v.pause();
+    else playing++;
+  }
+  if (!active || playing) return;
+  if (!doneAt) doneAt = performance.now();
+  else if (performance.now() - doneAt > HOLD_MS) restart();
+}, 40);
+
+function renderList() {
+  const el = $('#list');
+  el.innerHTML = '';
+  [...shots].reverse().forEach((s, i) => {
+    const b = document.createElement('button');
+    b.textContent = i === 0 ? '최신' : `${i}번 전`;
+    b.title = new Date(s.time).toLocaleTimeString();
+    b.className = s.id === cur ? 'on' : '';
+    b.onclick = () => select(s.id);
+    el.appendChild(b);
+  });
+}
+
+/* ───────── 버튼 ───────── */
+function showRate() { document.querySelectorAll('[data-rate]').forEach((b) => b.classList.toggle('on', +b.dataset.rate === rate)); }
+document.querySelectorAll('[data-rate]').forEach((b) => (b.onclick = () => {
+  rate = +b.dataset.rate; localStorage.swingRate = rate; showRate();
+  for (const r of ROLES) vids[r].playbackRate = rate;
+}));
+showRate();
+
+$('#pause').onclick = () => {
+  paused = !paused;
+  $('#pause').textContent = paused ? '▶' : '⏸';
+  for (const r of ROLES) if (impact[r] != null) paused ? vids[r].pause() : vids[r].play().catch(() => {});
+};
+function showMirror() { for (const r of ROLES) panels[r].classList.toggle('mirror', mirror); $('#mirror').classList.toggle('on', mirror); }
+$('#mirror').onclick = () => { mirror = !mirror; localStorage.swingMirror = mirror ? '1' : '0'; showMirror(); };
+showMirror();
+$('#manual').onclick = () => trigger(null);
+
+navigator.wakeLock?.request('screen').catch(() => {});
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') navigator.wakeLock?.request('screen').catch(() => {}); });
+
+openPeer();
+</script>
+</body>
+</html>
