@@ -305,7 +305,7 @@ function applyPan(r) {
 const applyAll = () => { for (const r of ROLES) applyPan(r); };
 function showZoom() {
   const m = Math.max(zooms.side, zooms.front);
-  $('#zoom').textContent = `확대 ${+m.toFixed(1)}x`;
+  $('#zoom').textContent = `확대 ${+m.toFixed(2)}x`;
   $('#zoom').classList.toggle('on', m > 1.01);
   document.querySelectorAll('#zoommenu button').forEach((b) => b.classList.toggle('on', Math.abs(+b.dataset.z - m) < 0.01));
 }
