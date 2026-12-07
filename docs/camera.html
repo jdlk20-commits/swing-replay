@@ -75,6 +75,10 @@ $('#sens').oninput = (e) => { threshold = +e.target.value; localStorage.swingThr
 
 let vstream, vtrack, mime, recs = [], capturing = false, lastDetect = 0, cap = null;
 const VIDEO = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60 } };
+const DEFAULT_ZOOM = role === 'front' ? 0.5 : 0.7;   // 기본 화각: 정면 0.5x, 측면 0.7x
+const CAM_KEY = 'swingCam2-' + role, ZOOM_KEY = 'swingZoom-' + role;
+const isUltra = (label) => /ultra|초광각|울트라/i.test(label || '');
+let zoomScale = 1;   // 슬라이더 값 × zoomScale = 화면에 표시하는 배율 (초광각 렌즈는 최소값이 0.5x)
 let code, peer, conn, dialedAt = 0, sendQ = Promise.resolve();
 
 function status(t) { $('#st').textContent = t; }
@@ -199,16 +203,18 @@ async function useVideoTrack(track) {
   const s = track.getSettings ? track.getSettings() : {};
   const selfie = s.facingMode ? s.facingMode === 'user' : /front|user|전면/i.test(track.label);
   $('#pv').style.transform = selfie ? 'scaleX(-1)' : 'none';   // 셀카일 때만 거울처럼 보이게
-  if (s.deviceId) localStorage.swingCam = s.deviceId;
+  if (s.deviceId) localStorage[CAM_KEY] = s.deviceId;
 
   const caps = track.getCapabilities ? track.getCapabilities() : {};
   const z = caps.zoom;
   if (z && z.max > z.min) {
     const el = $('#zoom');
+    zoomScale = isUltra(track.label) ? 0.5 / z.min : 1;
     el.min = z.min; el.max = z.max; el.step = z.step || 0.1; el.value = s.zoom || z.min;
-    $('#zoomv').textContent = (+el.value).toFixed(1) + 'x';
+    $('#zoomv').textContent = (el.value * zoomScale).toFixed(1) + 'x';
     $('#zoomrow').style.display = 'flex';
   } else {
+    zoomScale = 1;
     $('#zoomrow').style.display = 'none';
   }
   await listCams(s.deviceId);
@@ -216,7 +222,7 @@ async function useVideoTrack(track) {
 }
 
 async function switchCam(id) {
-  if (capturing) { $('#camsel').value = localStorage.swingCam || ''; return; }
+  if (capturing) { $('#camsel').value = localStorage[CAM_KEY] || ''; return; }
   status('카메라 전환 중…');
   recs.forEach(discard);
   recs = [];
@@ -235,11 +241,38 @@ async function switchCam(id) {
     }
   }
 }
-$('#camsel').onchange = (e) => switchCam(e.target.value);
+$('#camsel').onchange = (e) => { localStorage.removeItem(ZOOM_KEY); switchCam(e.target.value); };
 $('#zoom').oninput = async (e) => {
-  $('#zoomv').textContent = (+e.target.value).toFixed(1) + 'x';
+  $('#zoomv').textContent = (e.target.value * zoomScale).toFixed(1) + 'x';
+  localStorage[ZOOM_KEY] = e.target.value * zoomScale;
   try { await vtrack.applyConstraints({ advanced: [{ zoom: +e.target.value }] }); } catch {}
 };
+
+// 화면에 표시되는 배율(0.5x, 0.7x …)로 줌을 맞춘다. 맞출 수 없으면 false
+async function setShownZoom(shown) {
+  const z = vtrack.getCapabilities ? vtrack.getCapabilities().zoom : null;
+  if (!z || !(z.max > z.min)) return false;
+  const raw = Math.min(z.max, Math.max(z.min, shown / zoomScale));
+  try { await vtrack.applyConstraints({ advanced: [{ zoom: raw }] }); } catch { return false; }
+  $('#zoom').value = raw;
+  $('#zoomv').textContent = (raw * zoomScale).toFixed(1) + 'x';
+  localStorage[ZOOM_KEY] = raw * zoomScale;
+  return Math.abs(raw * zoomScale - shown) < 0.06;
+}
+
+// 기본 화각 맞추기: 지금 렌즈로 되면 그대로, 안 되면 초광각 렌즈로 바꿔서 맞춘다
+async function applyDefaultZoom(shown) {
+  const z = vtrack.getCapabilities ? vtrack.getCapabilities().zoom : null;
+  if (z && z.min * zoomScale <= shown + 0.01 && await setShownZoom(shown)) return true;
+  const cams = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+  const uw = cams.find((d) => isUltra(d.label) && !/front|전면/i.test(d.label));
+  if (!uw) return false;
+  const curId = vtrack.getSettings ? vtrack.getSettings().deviceId : null;
+  if (curId !== uw.deviceId) await switchCam(uw.deviceId);
+  if (!isUltra(vtrack.label)) return false;
+  if (shown <= 0.5 + 0.01) { localStorage[ZOOM_KEY] = 0.5; return true; }   // 초광각 렌즈 그대로가 0.5x
+  return await setShownZoom(shown);
+}
 
 async function start() {
   $('#err').textContent = '';
@@ -250,7 +283,7 @@ async function start() {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('카메라를 쓸 수 없습니다. 주소가 https:// 로 시작하는지 확인하세요.');
     const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
     const rear = { facingMode: { ideal: 'environment' }, ...VIDEO };   // 기본은 뒷면 카메라
-    const saved = localStorage.swingCam;
+    const saved = localStorage[CAM_KEY];
     let stream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ video: saved ? { deviceId: { exact: saved }, ...VIDEO } : rear, audio });
@@ -279,12 +312,17 @@ async function start() {
     }, 15);
 
     await useVideoTrack(stream.getVideoTracks()[0]);
+    let zoomNote = '';
+    const savedZoom = +localStorage[ZOOM_KEY];
+    if (saved && savedZoom) await setShownZoom(savedZoom);
+    else if (!saved && !(await applyDefaultZoom(DEFAULT_ZOOM))) zoomNote = `이 폰은 ${DEFAULT_ZOOM}x 자동 설정이 안 됩니다 — 아래 카메라 목록에서 골라 주세요`;
     setInterval(tick, 250);
 
     $('#startwrap').style.display = 'none';
     $('#bot').style.display = 'flex';
     keepAwake();
     connect();
+    if (zoomNote) status(zoomNote);
   } catch (e) {
     $('#err').textContent = '시작 실패: ' + (e.message || e.name);
   }
