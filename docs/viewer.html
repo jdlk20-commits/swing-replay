@@ -36,6 +36,20 @@
   #code { font-size: 14px; color: #9db3a6; }
   #code.off { color: #ff8f8f; }
 </style>
+<script>
+// 새 버전이 올라와 있으면 예전에 저장된 화면 대신 새 화면으로 한 번 다시 연다
+(async () => {
+  try {
+    const url = location.pathname;
+    const old = await (await fetch(url, { cache: 'force-cache' })).text();
+    const fresh = await (await fetch(url, { cache: 'reload' })).text();
+    if (old !== fresh && sessionStorage.swingReloaded !== fresh.length + '') {
+      sessionStorage.swingReloaded = fresh.length + '';
+      location.reload();
+    }
+  } catch {}
+})();
+</script>
 </head>
 <body>
 <div id="stage">
