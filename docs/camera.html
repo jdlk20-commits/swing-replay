@@ -109,7 +109,7 @@ const FAR_ROWS = 0.35;        // 움직임이 화면 높이의 이 비율보다 
 let motionOn = localStorage.swingMotionOn !== '0';
 let motionThr = +localStorage.swingMotionThr || 0.04;
 let motionLog = [];            // 최근 움직임 기록 [{t, m}]
-let ignoredAt = 0;
+let ignoredAt = 0, deciding = false, lastSoundAt = -1e9;
 $('#msens').value = motionThr;
 function showMotionUi() {
   $('#mtoggle').textContent = motionOn ? '켜짐' : '꺼짐';
@@ -126,16 +126,22 @@ const recentMotion = () => {
   for (const e of motionLog) if (e.t >= from && e.m > m) m = e.m;
   return m;
 };
-// 스윙은 "가만히 서 있다가(어드레스) → 갑자기 크게 움직임" 이다. 걸어 다닐 때는 계속 움직이므로,
-// 소리 나기 1.4~3초 전 구간이 대체로 조용했는지를 함께 본다.
-const STILL_FROM = 3000, STILL_TO = 1400;
-const wasStill = () => {
-  const now = performance.now();
-  const v = motionLog.filter((e) => e.t >= now - STILL_FROM && e.t <= now - STILL_TO).map((e) => e.m).sort((a, b) => a - b);
-  if (v.length < 8) return false;
-  return v[v.length >> 1] < motionThr * 0.5;   // 그 구간의 절반 이상이 기준의 절반보다 조용했다
-};
-const isSwing = () => recentMotion() >= motionThr && wasStill();
+// 스윙과 걷기를 가르는 기준 (소리가 난 시각 t 를 기준으로 앞뒤 움직임을 본다)
+//  1) 소리 1.4~3초 전은 대체로 조용했다 (어드레스) — 계속 걸어 다니는 중이 아니다
+//  2) 소리 0.45~1.2초 전에 이미 움직임이 시작돼 있었다 (백스윙) — 막 발을 뗀 순간이 아니다
+//  3) 소리 순간의 움직임이 그 직전보다 뚜렷하게 크다 (다운스윙은 백스윙보다 훨씬 빠르다) — 걷기는 속도가 일정하다
+const DECIDE_MS = 300;         // 소리가 난 뒤 이만큼 더 지켜보고 판단한다 (임팩트 직후 움직임까지 보려고)
+const median = (v) => (v.length ? v.slice().sort((a, b) => a - b)[v.length >> 1] : 0);
+function judgeSwing(t) {
+  const win = (a, b) => motionLog.filter((e) => e.t >= t + a && e.t <= t + b).map((e) => e.m);
+  const late = Math.max(0, ...win(-350, DECIDE_MS));
+  if (late < motionThr) return 'none';
+  const before = win(-3000, -1400), early = win(-1200, -450);
+  const still = before.length >= 8 && median(before) < motionThr * 0.5;
+  const backswing = early.filter((m) => m >= motionThr * 0.2).length >= 3;
+  const burst = late >= 1.5 * median(early);
+  return still && backswing && burst ? 'swing' : 'other';
+}
 function startMotion() {
   const cv = document.createElement('canvas');
   cv.width = MW; cv.height = MH;
@@ -255,11 +261,14 @@ function onTrigger(shotId) {
   else capture(shotId);
 }
 
-function capture(remoteId) {
+// at: 공 소리가 난 시각. 패드 신호로 찍을 때는 내가 방금 들은 소리가 있으면 그 시각을 임팩트로 쓴다
+function capture(remoteId, at) {
   if (capturing || !recs.length) return;
   capturing = true;
-  lastDetect = performance.now();
-  const c = (cap = { impactAt: performance.now(), id: remoteId || null });
+  const now = performance.now();
+  lastDetect = now;
+  const impactAt = at || (remoteId && now - lastSoundAt < 1200 ? lastSoundAt : now);
+  const c = (cap = { impactAt, id: remoteId || null });
   if (!remoteId && conn && conn.open) conn.send({ t: 'trigger' });
   status('촬영!');
   $('#flash').classList.add('on');
@@ -278,7 +287,7 @@ function capture(remoteId) {
         .catch(() => status('전송 실패 — 패드 연결 확인'));
     };
     r.rec.stop();
-  }, POST_MS);
+  }, Math.max(300, POST_MS - (now - impactAt)));
 }
 
 /* ───────── 카메라(렌즈) 선택과 줌 ───────── */
@@ -410,11 +419,22 @@ async function start() {
       $('#lvl').style.width = Math.min(100, shown / LEVEL_MAX * 100) + '%';
       $('#lvl').style.background = shown >= threshold ? '#ffd24a' : '#5fd38d';
       if (level >= threshold && !capturing && performance.now() - lastDetect > REFRACT_MS) {
-        if (!motionOn || isSwing()) capture(null);
-        else if (performance.now() - ignoredAt > 1500) {   // 소리는 났지만 스윙 움직임이 없었다 → 찍지 않는다
-          ignoredAt = performance.now();
-          status(recentMotion() >= motionThr ? '소리 감지 — 스윙 동작이 아니라 건너뜀' : '소리만 감지 — 움직임 없어 건너뜀');
-          setTimeout(() => { if ($('#st').textContent.includes('건너뜀')) status('대기 중'); }, 2000);
+        const at = performance.now();
+        lastSoundAt = at;
+        if (!motionOn) capture(null, at);
+        else if (!deciding) {
+          deciding = true;
+          setTimeout(() => {   // 임팩트 직후 움직임까지 본 다음에 판단한다
+            deciding = false;
+            if (capturing) return;
+            const j = judgeSwing(at);
+            if (j === 'swing') capture(null, at);
+            else if (performance.now() - ignoredAt > 1500) {   // 소리는 났지만 스윙이 아니다 → 찍지 않는다
+              ignoredAt = performance.now();
+              status(j === 'other' ? '소리 감지 — 스윙 동작이 아니라 건너뜀' : '소리만 감지 — 움직임 없어 건너뜀');
+              setTimeout(() => { if ($('#st').textContent.includes('건너뜀')) status('대기 중'); }, 2000);
+            }
+          }, DECIDE_MS);
         }
       }
     }, 15);
