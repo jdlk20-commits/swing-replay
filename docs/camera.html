@@ -15,7 +15,13 @@
   #st { font-size: 22px; font-weight: 700; text-align: center; text-shadow: 0 1px 4px #000; }
   #meter { position: relative; height: 14px; background: #fff3; border-radius: 7px; overflow: hidden; }
   #lvl { height: 100%; width: 0; background: #5fd38d; }
-  #thr { position: absolute; top: 0; bottom: 0; width: 3px; background: #ffd24a; }
+  #thr, #mthr { position: absolute; top: 0; bottom: 0; width: 3px; background: #ffd24a; }
+  .meter { position: relative; height: 14px; background: #fff3; border-radius: 7px; overflow: hidden; }
+  #mlvl { height: 100%; width: 0; background: #5fb0d3; }
+  #motionbox.off .meter, #motionbox.off #msensrow { display: none; }
+  #motionbox { display: flex; flex-direction: column; gap: 10px; }
+  #mtoggle { padding: 8px 12px; font-size: 14px; }
+  #mtoggle.on { background: #2f7d4f; }
   .row { display: flex; align-items: center; gap: 10px; font-size: 14px; }
   .row input, .row select { flex: 1; min-width: 0; }
   .row select { font: inherit; padding: 10px; border-radius: 10px; border: 0; background: #fff2; color: #fff; }
@@ -50,7 +56,12 @@
 <div id="bot">
   <div id="st">대기 중</div>
   <div id="meter"><div id="lvl"></div><div id="thr"></div></div>
-  <div class="row"><span>민감</span><input id="sens" type="range" min="0.05" max="2" step="0.01"><span>둔감</span></div>
+  <div class="row"><span>소리 민감</span><input id="sens" type="range" min="0.05" max="2" step="0.01"><span>둔감</span></div>
+  <div id="motionbox">
+    <div class="row"><span style="flex:1">스윙 움직임이 있을 때만 촬영</span><button id="mtoggle"></button></div>
+    <div class="meter"><div id="mlvl"></div><div id="mthr"></div></div>
+    <div class="row" id="msensrow"><span>움직임 민감</span><input id="msens" type="range" min="0.005" max="0.3" step="0.005"><span>둔감</span></div>
+  </div>
   <div class="row"><span>카메라</span><select id="camsel"></select></div>
   <div class="row" id="zoomrow" style="display:none"><span>줌</span><input id="zoom" type="range"><span id="zoomv"></span></div>
   <button id="test">테스트 촬영</button>
@@ -60,7 +71,7 @@
   <div style="color:#9db3a6">패드에 표시된 연결 코드</div>
   <input id="codein" inputmode="numeric" maxlength="4" placeholder="0000">
   <button id="start">카메라 시작</button>
-  <div style="color:#9db3a6">뒷면 카메라가 나를 향하게 세워 두세요.<br>공 맞는 소리가 나면 자동으로 저장됩니다.</div>
+  <div style="color:#9db3a6">뒷면 카메라가 나를 향하게 세워 두세요.<br>스윙 움직임과 공 맞는 소리가 함께 잡히면 자동으로 저장됩니다.</div>
   <div id="err"></div>
 </div>
 
@@ -87,6 +98,69 @@ const LEVEL_MAX = 2;   // 1 까지는 소리의 최대 크기, 1 을 넘는 구�
 const showThr = () => ($('#thr').style.left = `calc(${threshold / LEVEL_MAX * 100}% - 1px)`);
 showThr();
 $('#sens').oninput = (e) => { threshold = +e.target.value; localStorage.swingThreshold = threshold; showThr(); };
+
+/* ───────── 스윙 움직임 감지 ─────────
+   화면 가운데 부분에서 직전 장면과 달라진 정도를 재서, 공 소리 직전에 큰 움직임(스윙)이 있었는지 본다.
+   옆 타석 공 소리는 내 화면에 움직임이 없으므로 걸러진다. */
+const MOTION_MAX = 0.3;        // 움직임 막대의 오른쪽 끝 (가운데 화면의 30% 가 바뀜)
+const MOTION_WINDOW = 900;     // 소리 직전 이 시간(ms) 안에 움직임이 있었어야 한다
+const MW = 48, MH = 48;
+const FAR_ROWS = 0.35;        // 움직임이 화면 높이의 이 비율보다 작게 걸치면 '멀리 있는 움직임'으로 본다
+let motionOn = localStorage.swingMotionOn !== '0';
+let motionThr = +localStorage.swingMotionThr || 0.04;
+let motionLog = [];            // 최근 움직임 기록 [{t, m}]
+let ignoredAt = 0;
+$('#msens').value = motionThr;
+function showMotionUi() {
+  $('#mtoggle').textContent = motionOn ? '켜짐' : '꺼짐';
+  $('#mtoggle').classList.toggle('on', motionOn);
+  $('#motionbox').classList.toggle('off', !motionOn);
+  $('#mthr').style.left = `calc(${motionThr / MOTION_MAX * 100}% - 1px)`;
+}
+showMotionUi();
+$('#mtoggle').onclick = () => { motionOn = !motionOn; localStorage.swingMotionOn = motionOn ? '1' : '0'; showMotionUi(); };
+$('#msens').oninput = (e) => { motionThr = +e.target.value; localStorage.swingMotionThr = motionThr; showMotionUi(); };
+const recentMotion = () => {
+  const from = performance.now() - MOTION_WINDOW;
+  let m = 0;
+  for (const e of motionLog) if (e.t >= from && e.m > m) m = e.m;
+  return m;
+};
+function startMotion() {
+  const cv = document.createElement('canvas');
+  cv.width = MW; cv.height = MH;
+  const g = cv.getContext('2d', { willReadFrequently: true });
+  let prev = null, shownM = 0;
+  const x0 = Math.round(MW * 0.2), x1 = Math.round(MW * 0.8);   // 가운데 60% 만 본다 (양옆 타석 제외)
+  setInterval(() => {
+    const v = $('#pv');
+    if (v.readyState < 2 || !v.videoWidth) return;
+    g.drawImage(v, 0, 0, MW, MH);
+    const d = g.getImageData(0, 0, MW, MH).data;
+    const cur = new Uint8Array(MW * MH);
+    for (let i = 0, j = 0; i < cur.length; i++, j += 4) cur[i] = (d[j] * 3 + d[j + 1] * 6 + d[j + 2]) / 10;
+    let m = 0;
+    if (prev) {
+      let changed = 0, n = 0, rows = 0;
+      for (let y = 0; y < MH; y++) {
+        let inRow = 0;
+        for (let x = x0; x < x1; x++) { n++; if (Math.abs(cur[y * MW + x] - prev[y * MW + x]) > 24) inRow++; }
+        changed += inRow;
+        if (inRow >= 2) rows++;
+      }
+      m = changed / n;
+      // 멀리 있는 사람은 화면에서 작게 보인다 → 움직임이 화면 높이의 1/3 에 못 미치면 크게 낮춰서 센다
+      m *= Math.min(1, (rows / MH) / FAR_ROWS) ** 2;
+    }
+    prev = cur;
+    const now = performance.now();
+    motionLog.push({ t: now, m });
+    while (motionLog.length && motionLog[0].t < now - 3000) motionLog.shift();
+    shownM = Math.max(m, shownM * 0.85);
+    $('#mlvl').style.width = Math.min(100, shownM / MOTION_MAX * 100) + '%';
+    $('#mlvl').style.background = shownM >= motionThr ? '#ffd24a' : '#5fb0d3';
+  }, 60);
+}
 
 let vstream, vtrack, mime, recs = [], capturing = false, lastDetect = 0, cap = null;
 const VIDEO = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60 } };
@@ -325,7 +399,14 @@ async function start() {
       shown = Math.max(level, shown * 0.9);
       $('#lvl').style.width = Math.min(100, shown / LEVEL_MAX * 100) + '%';
       $('#lvl').style.background = shown >= threshold ? '#ffd24a' : '#5fd38d';
-      if (level >= threshold && !capturing && performance.now() - lastDetect > REFRACT_MS) capture(null);
+      if (level >= threshold && !capturing && performance.now() - lastDetect > REFRACT_MS) {
+        if (!motionOn || recentMotion() >= motionThr) capture(null);
+        else if (performance.now() - ignoredAt > 1500) {   // 소리는 났지만 스윙 움직임이 없었다 → 찍지 않는다
+          ignoredAt = performance.now();
+          status('소리만 감지 — 움직임 없어 건너뜀');
+          setTimeout(() => { if ($('#st').textContent.startsWith('소리만')) status('대기 중'); }, 2000);
+        }
+      }
     }, 15);
 
     await useVideoTrack(stream.getVideoTracks()[0]);
@@ -334,6 +415,7 @@ async function start() {
     if (saved && savedZoom) await setShownZoom(savedZoom);
     else if (!saved && !(await applyDefaultZoom(DEFAULT_ZOOM))) zoomNote = `이 폰은 ${DEFAULT_ZOOM}x 자동 설정이 안 됩니다 — 아래 카메라 목록에서 골라 주세요`;
     setInterval(tick, 250);
+    startMotion();
 
     $('#startwrap').style.display = 'none';
     $('#bot').style.display = 'flex';
