@@ -126,6 +126,16 @@ const recentMotion = () => {
   for (const e of motionLog) if (e.t >= from && e.m > m) m = e.m;
   return m;
 };
+// 스윙은 "가만히 서 있다가(어드레스) → 갑자기 크게 움직임" 이다. 걸어 다닐 때는 계속 움직이므로,
+// 소리 나기 1.4~3초 전 구간이 대체로 조용했는지를 함께 본다.
+const STILL_FROM = 3000, STILL_TO = 1400;
+const wasStill = () => {
+  const now = performance.now();
+  const v = motionLog.filter((e) => e.t >= now - STILL_FROM && e.t <= now - STILL_TO).map((e) => e.m).sort((a, b) => a - b);
+  if (v.length < 8) return false;
+  return v[v.length >> 1] < motionThr * 0.5;   // 그 구간의 절반 이상이 기준의 절반보다 조용했다
+};
+const isSwing = () => recentMotion() >= motionThr && wasStill();
 function startMotion() {
   const cv = document.createElement('canvas');
   cv.width = MW; cv.height = MH;
@@ -155,7 +165,7 @@ function startMotion() {
     prev = cur;
     const now = performance.now();
     motionLog.push({ t: now, m });
-    while (motionLog.length && motionLog[0].t < now - 3000) motionLog.shift();
+    while (motionLog.length && motionLog[0].t < now - 4000) motionLog.shift();
     shownM = Math.max(m, shownM * 0.85);
     $('#mlvl').style.width = Math.min(100, shownM / MOTION_MAX * 100) + '%';
     $('#mlvl').style.background = shownM >= motionThr ? '#ffd24a' : '#5fb0d3';
@@ -400,11 +410,11 @@ async function start() {
       $('#lvl').style.width = Math.min(100, shown / LEVEL_MAX * 100) + '%';
       $('#lvl').style.background = shown >= threshold ? '#ffd24a' : '#5fd38d';
       if (level >= threshold && !capturing && performance.now() - lastDetect > REFRACT_MS) {
-        if (!motionOn || recentMotion() >= motionThr) capture(null);
+        if (!motionOn || isSwing()) capture(null);
         else if (performance.now() - ignoredAt > 1500) {   // 소리는 났지만 스윙 움직임이 없었다 → 찍지 않는다
           ignoredAt = performance.now();
-          status('소리만 감지 — 움직임 없어 건너뜀');
-          setTimeout(() => { if ($('#st').textContent.startsWith('소리만')) status('대기 중'); }, 2000);
+          status(recentMotion() >= motionThr ? '소리 감지 — 스윙 동작이 아니라 건너뜀' : '소리만 감지 — 움직임 없어 건너뜀');
+          setTimeout(() => { if ($('#st').textContent.includes('건너뜀')) status('대기 중'); }, 2000);
         }
       }
     }, 15);
