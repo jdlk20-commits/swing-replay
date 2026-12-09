@@ -88,7 +88,7 @@ $('#codein').value = qs.get('code') || localStorage.swingCode || '';
 const PREFIX = 'swingreplay-';
 const POST_MS = 2300;     // 임팩트 후 더 찍는 시간
 const STAGGER_MS = 6000;  // 임팩트 전 최소 확보 시간
-const REFRACT_MS = 8000;  // 한 번 찍은 뒤 다시 감지하기까지의 간격 (치고 나서 걸어가는 동안은 안 찍히게)
+const REFRACT_MS = 4000;  // 한 번 찍은 뒤 다시 감지하기까지의 간격
 const CHUNK = 15000;      // 전송 조각 크기(바이트)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
