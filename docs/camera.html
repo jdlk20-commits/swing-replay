@@ -127,9 +127,9 @@ const recentMotion = () => {
   return m;
 };
 // 스윙과 걷기를 가르는 기준 (소리가 난 시각 t 를 기준으로 앞뒤 움직임을 본다)
-//  1) 소리 1.4~3초 전은 대체로 조용했다 (어드레스) — 계속 걸어 다니는 중이 아니다
-//  2) 소리 0.45~1.2초 전에 이미 움직임이 시작돼 있었다 (백스윙) — 막 발을 뗀 순간이 아니다
-//  3) 소리 순간의 움직임이 그 직전보다 뚜렷하게 크다 (다운스윙은 백스윙보다 훨씬 빠르다) — 걷기는 속도가 일정하다
+//  1) 소리 0.45~1.2초 전에 이미 움직임이 시작돼 있었다 (백스윙) — 막 발을 뗀 순간이 아니다
+//  2) 소리 순간의 움직임이 그 직전보다 뚜렷하게 크다 (다운스윙은 백스윙보다 훨씬 빠르다) — 걷기는 속도가 일정하다
+//  치기 전에 가만히 있었는지는 보지 않는다 (움직이다가 바로 쳐도 찍혀야 한다)
 const DECIDE_MS = 300;         // 소리가 난 뒤 이만큼 더 지켜보고 판단한다 (임팩트 직후 움직임까지 보려고)
 const BURST = 1.2;             // 소리 순간의 움직임이 직전(백스윙)의 몇 배 이상이어야 스윙으로 보는지
 const pct = (m) => (m * 100).toFixed(1);
@@ -141,9 +141,8 @@ function judgeSwing(t) {
   if (peak < motionThr) return { ok: false, why: `움직임이 작음 (${pct(peak)} / 기준 ${pct(motionThr)})` };
   const top = lateAll.slice(0, 3);
   const late = top.reduce((a, b) => a + b, 0) / top.length;   // 소리 순간의 움직임 (큰 것 3개 평균)
-  const before = win(-3000, -1400), early = win(-1200, -450);
-  const beforeMed = median(before), earlyMed = median(early);
-  if (!(before.length >= 8 && beforeMed < motionThr * 0.7)) return { ok: false, why: `치기 전에 계속 움직임 (${pct(beforeMed)})` };
+  const early = win(-1200, -450);
+  const earlyMed = median(early);
   if (early.filter((m) => m >= motionThr * 0.15).length < 2) return { ok: false, why: '백스윙 없이 갑자기 움직임' };
   const ratio = earlyMed > 0 ? late / earlyMed : 99;
   if (ratio < BURST) return { ok: false, why: `빨라지는 동작 아님 (${ratio.toFixed(1)}배)` };
