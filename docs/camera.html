@@ -60,7 +60,7 @@
   <div id="motionbox">
     <div class="row"><span style="flex:1">스윙 움직임이 있을 때만 촬영</span><button id="mtoggle"></button></div>
     <div class="meter"><div id="mlvl"></div><div id="mthr"></div></div>
-    <div class="row" id="msensrow"><span>움직임 민감</span><input id="msens" type="range" min="0.005" max="0.3" step="0.005"><span>둔감</span></div>
+    <div class="row" id="msensrow"><span>움직임 민감</span><input id="msens" type="range" min="0.002" max="0.3" step="0.001"><span>둔감</span></div>
   </div>
   <div class="row"><span>카메라</span><select id="camsel"></select></div>
   <div class="row" id="zoomrow" style="display:none"><span>줌</span><input id="zoom" type="range"><span id="zoomv"></span></div>
@@ -105,9 +105,9 @@ $('#sens').oninput = (e) => { threshold = +e.target.value; localStorage.swingThr
 const MOTION_MAX = 0.3;        // 움직임 막대의 오른쪽 끝 (가운데 화면의 30% 가 바뀜)
 const MOTION_WINDOW = 900;     // 소리 직전 이 시간(ms) 안에 움직임이 있었어야 한다
 const MW = 48, MH = 48;
-const FAR_ROWS = 0.35;        // 움직임이 화면 높이의 이 비율보다 작게 걸치면 '멀리 있는 움직임'으로 본다
+const FAR_ROWS = 0.25;        // 움직임이 화면 높이의 이 비율보다 작게 걸치면 '멀리 있는 움직임'으로 본다
 let motionOn = localStorage.swingMotionOn !== '0';
-let motionThr = +localStorage.swingMotionThr || 0.04;
+let motionThr = +localStorage.swingMotionThr2 || 0.015;   // 작은 스윙도 잡히도록 기본을 민감하게
 let motionLog = [];            // 최근 움직임 기록 [{t, m}]
 let ignoredAt = 0, deciding = false, lastSoundAt = -1e9;
 $('#msens').value = motionThr;
@@ -119,7 +119,7 @@ function showMotionUi() {
 }
 showMotionUi();
 $('#mtoggle').onclick = () => { motionOn = !motionOn; localStorage.swingMotionOn = motionOn ? '1' : '0'; showMotionUi(); };
-$('#msens').oninput = (e) => { motionThr = +e.target.value; localStorage.swingMotionThr = motionThr; showMotionUi(); };
+$('#msens').oninput = (e) => { motionThr = +e.target.value; localStorage.swingMotionThr2 = motionThr; showMotionUi(); };
 const recentMotion = () => {
   const from = performance.now() - MOTION_WINDOW;
   let m = 0;
@@ -171,7 +171,7 @@ function startMotion() {
         if (inRow >= 2) rows++;
       }
       m = changed / n;
-      // 멀리 있는 사람은 화면에서 작게 보인다 → 움직임이 화면 높이의 1/3 에 못 미치면 크게 낮춰서 센다
+      // 멀리 있는 사람은 화면에서 작게 보인다 → 움직임이 화면 높이의 1/4 에 못 미치면 크게 낮춰서 센다
       m *= Math.min(1, (rows / MH) / FAR_ROWS) ** 2;
     }
     prev = cur;
