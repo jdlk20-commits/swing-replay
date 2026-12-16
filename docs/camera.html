@@ -58,9 +58,9 @@
   <div id="meter"><div id="lvl"></div><div id="thr"></div></div>
   <div class="row"><span>소리 민감</span><input id="sens" type="range" min="0.05" max="2" step="0.01"><span>둔감</span></div>
   <div id="motionbox">
-    <div class="row"><span style="flex:1">스윙 움직임이 있을 때만 촬영</span><button id="mtoggle"></button></div>
+    <div class="row"><span style="flex:1">움직임이 있을 때만 촬영</span><button id="mtoggle"></button></div>
     <div class="meter"><div id="mlvl"></div><div id="mthr"></div></div>
-    <div class="row" id="msensrow"><span>움직임 민감</span><input id="msens" type="range" min="0.002" max="0.3" step="0.001"><span>둔감</span></div>
+    <div class="row" id="msensrow"><span>움직임 민감</span><input id="msens" type="range" min="0.001" max="0.3" step="0.001"><span>둔감</span></div>
   </div>
   <div class="row"><span>카메라</span><select id="camsel"></select></div>
   <div class="row" id="zoomrow" style="display:none"><span>줌</span><input id="zoom" type="range"><span id="zoomv"></span></div>
@@ -71,7 +71,7 @@
   <div style="color:#9db3a6">패드에 표시된 연결 코드</div>
   <input id="codein" inputmode="numeric" maxlength="4" placeholder="0000">
   <button id="start">카메라 시작</button>
-  <div style="color:#9db3a6">뒷면 카메라가 나를 향하게 세워 두세요.<br>스윙 움직임과 공 맞는 소리가 함께 잡히면 자동으로 저장됩니다.</div>
+  <div style="color:#9db3a6">뒷면 카메라가 나를 향하게 세워 두세요.<br>움직임과 공 맞는 소리가 함께 잡히면 자동으로 저장됩니다.</div>
   <div id="err"></div>
 </div>
 
@@ -103,11 +103,12 @@ $('#sens').oninput = (e) => { threshold = +e.target.value; localStorage.swingThr
    화면 가운데 부분에서 직전 장면과 달라진 정도를 재서, 공 소리 직전에 큰 움직임(스윙)이 있었는지 본다.
    옆 타석 공 소리는 내 화면에 움직임이 없으므로 걸러진다. */
 const MOTION_MAX = 0.3;        // 움직임 막대의 오른쪽 끝 (가운데 화면의 30% 가 바뀜)
-const MOTION_WINDOW = 900;     // 소리 직전 이 시간(ms) 안에 움직임이 있었어야 한다
 const MW = 48, MH = 48;
-const FAR_ROWS = 0.25;        // 움직임이 화면 높이의 이 비율보다 작게 걸치면 '멀리 있는 움직임'으로 본다
+const X0 = Math.round(MW * 0.2), X1 = Math.round(MW * 0.8);   // 가운데 60% 만 본다 (양옆 타석 제외)
+const LAG = 3;                 // 몇 장면 전과 비교할지 (한 장면 60ms)
+const FAR_ROWS = 0.18;        // 움직임이 화면 높이의 이 비율보다 작게 걸치면 '멀리 있는 움직임'으로 본다
 let motionOn = localStorage.swingMotionOn !== '0';
-let motionThr = +localStorage.swingMotionThr2 || 0.015;   // 작은 스윙도 잡히도록 기본을 민감하게
+let motionThr = +localStorage.swingMotionThr3 || 0.003;   // 작은 스윙도 잡히도록 기본을 민감하게
 let motionLog = [];            // 최근 움직임 기록 [{t, m}]
 let ignoredAt = 0, deciding = false, lastSoundAt = -1e9;
 $('#msens').value = motionThr;
@@ -119,64 +120,105 @@ function showMotionUi() {
 }
 showMotionUi();
 $('#mtoggle').onclick = () => { motionOn = !motionOn; localStorage.swingMotionOn = motionOn ? '1' : '0'; showMotionUi(); };
-$('#msens').oninput = (e) => { motionThr = +e.target.value; localStorage.swingMotionThr2 = motionThr; showMotionUi(); };
-const recentMotion = () => {
-  const from = performance.now() - MOTION_WINDOW;
-  let m = 0;
-  for (const e of motionLog) if (e.t >= from && e.m > m) m = e.m;
-  return m;
-};
-// 스윙과 걷기를 가르는 기준 (소리가 난 시각 t 를 기준으로 앞뒤 움직임을 본다)
-//  1) 소리 0.45~1.2초 전에 이미 움직임이 시작돼 있었다 (백스윙) — 막 발을 뗀 순간이 아니다
-//  2) 소리 순간의 움직임이 그 직전보다 뚜렷하게 크다 (다운스윙은 백스윙보다 훨씬 빠르다) — 걷기는 속도가 일정하다
-//  치기 전에 가만히 있었는지는 보지 않는다 (움직이다가 바로 쳐도 찍혀야 한다)
+$('#msens').oninput = (e) => { motionThr = +e.target.value; localStorage.swingMotionThr3 = motionThr; showMotionUi(); };
+// 소리가 난 시각 t 앞뒤로 움직임이 있었는지만 본다 (스윙 모양은 따지지 않는다).
+// 한순간 튄 값에 속지 않도록, 기준을 넘은 장면이 NEED 개 이상이어야 움직임으로 인정한다.
 const DECIDE_MS = 300;         // 소리가 난 뒤 이만큼 더 지켜보고 판단한다 (임팩트 직후 움직임까지 보려고)
-const BURST = 1.2;             // 소리 순간의 움직임이 직전(백스윙)의 몇 배 이상이어야 스윙으로 보는지
+const BEFORE_MS = 700;         // 소리 나기 전 이만큼을 본다
+const NEED = 4;
 const pct = (m) => (m * 100).toFixed(1);
-const median = (v) => (v.length ? v.slice().sort((a, b) => a - b)[v.length >> 1] : 0);
-function judgeSwing(t) {
-  const win = (a, b) => motionLog.filter((e) => e.t >= t + a && e.t <= t + b).map((e) => e.m);
-  const lateAll = win(-350, DECIDE_MS).sort((a, b) => b - a);
-  const peak = lateAll[0] || 0;
-  if (peak < motionThr) return { ok: false, why: `움직임이 작음 (${pct(peak)} / 기준 ${pct(motionThr)})` };
-  const top = lateAll.slice(0, 3);
-  const late = top.reduce((a, b) => a + b, 0) / top.length;   // 소리 순간의 움직임 (큰 것 3개 평균)
-  const early = win(-1200, -450);
-  const earlyMed = median(early);
-  if (early.filter((m) => m >= motionThr * 0.15).length < 2) return { ok: false, why: '백스윙 없이 갑자기 움직임' };
-  const ratio = earlyMed > 0 ? late / earlyMed : 99;
-  if (ratio < BURST) return { ok: false, why: `빨라지는 동작 아님 (${ratio.toFixed(1)}배)` };
-  return { ok: true };
+function judgeMotion(t) {
+  const v = motionLog.filter((e) => e.t >= t - BEFORE_MS && e.t <= t + DECIDE_MS).map((e) => e.m).sort((a, b) => b - a);
+  const m = v[NEED - 1] || 0;
+  const still = m < motionThr;
+  return { ok: !still && !isWalking(t), still, m };
+}
+// 걷기(다가오기·멀어지기·지나가기) 구분. 걷기가 뚜렷할 때만 true — 애매하면 찍는다
+//  계속 걷는 중: 다리 쪽이 쉬지 않고 움직인다 (스윙은 어드레스나 백스윙 꼭대기에서 멈추는 순간이 있다)
+//  막 걷기 시작: 1초쯤 전과 자리·크기가 크게 다르다 (스윙은 임팩트 때 몸이 어드레스 자리로 돌아와 있다)
+//  옆으로 지나감: 움직임의 중심이 옆으로 크게 옮겨 간다
+function isWalking(t) {
+  const at = (a, b) => motionLog.filter((e) => e.mask && e.t >= t + a && e.t <= t + b);
+  const span = at(-1700, 60), rowN = new Array(MH).fill(0);
+  if (!span.length) return false;
+  let area = 0, total = 0;
+  for (let i = 0; i < MW * MH; i++) {
+    let c = 0;
+    for (const e of span) c += e.mask[i];
+    if (c) area++;
+    rowN[(i / MW) | 0] += c;
+    total += c;
+  }
+  if (!area) return false;
+  // 움직임이 걸친 위아래 범위에서 아래쪽 35% 를 다리 쪽으로 본다
+  let y0 = 0, y1 = MH - 1, c = 0;
+  while (c + rowN[y0] < total * 0.01) c += rowN[y0++];
+  c = 0;
+  while (c + rowN[y1] < total * 0.01) c += rowN[y1--];
+  const cut = y1 - (y1 - y0) * 0.35;
+  const seen = at(-1700, -200).map((e) => {
+    let legs = 0, n = 0, sx = 0;
+    for (let i = 0; i < e.mask.length; i++) if (e.mask[i]) { n++; sx += i % MW; if (((i / MW) | 0) > cut) legs++; }
+    return { dt: e.t - t, legs, n, cx: n ? sx / n : 0 };
+  });
+  if (!seen.some((e) => e.dt >= -600 && e.legs >= 3)) return false;   // 소리 직전에 다리 쪽이 멈춰 있었다
+  let best = Infinity;
+  for (const p of at(-1700, -1050)) for (const q of at(-120, 60)) best = Math.min(best, diffMask(q.f, p.f).changed);
+  const moved = best === Infinity ? 0 : best / area;   // 움직인 칸 가운데 1초 전과 달라져 있는 칸의 비율
+  let quiet = 0, longest = 0;                          // 움직임이 멈춘 장면이 이어진 최대 길이
+  for (const e of seen) { quiet = e.n < 4 ? quiet + 1 : 0; longest = Math.max(longest, quiet); }
+  const legShare = seen.filter((e) => e.legs >= 2).length / seen.length;
+  if (legShare >= 0.65 && longest <= 3 && moved >= 0.12) return true;
+  if (moved >= 0.35) return true;
+  const big = seen.filter((e) => e.dt >= -1000 && e.n > 3);
+  return big.length > 1 && Math.abs(big[big.length - 1].cx - big[0].cx) >= MW / 6;
+}
+
+// 두 장면에서 달라진 칸을 찾는다. 화면 전체 밝기가 변한 만큼은 빼고 본다
+function diffMask(cur, prev) {
+  let sum = 0, changed = 0;
+  for (let y = 0; y < MH; y++) for (let x = X0; x < X1; x++) sum += cur[y * MW + x] - prev[y * MW + x];
+  const shift = sum / (MH * (X1 - X0)), mask = new Uint8Array(MW * MH);
+  for (let y = 0; y < MH; y++) for (let x = X0; x < X1; x++) {
+    const i = y * MW + x;
+    if (Math.abs(cur[i] - prev[i] - shift) > 24) { mask[i] = 1; changed++; }
+  }
+  return { mask, changed };
 }
 function startMotion() {
-  const cv = document.createElement('canvas');
-  cv.width = MW; cv.height = MH;
+  // 카메라 잡티에 속지 않도록, 칸마다 여러 점(SUB×SUB)을 평균 내서 본다
+  const SUB = 4, cv = document.createElement('canvas');
+  cv.width = MW * SUB; cv.height = MH * SUB;
   const g = cv.getContext('2d', { willReadFrequently: true });
-  let prev = null, shownM = 0;
-  const x0 = Math.round(MW * 0.2), x1 = Math.round(MW * 0.8);   // 가운데 60% 만 본다 (양옆 타석 제외)
+  g.imageSmoothingQuality = 'high';
+  const frames = [], masks = [];   // 최근 장면들, 최근 '달라진 칸' 기록
+  let shownM = 0;
   setInterval(() => {
     const v = $('#pv');
     if (v.readyState < 2 || !v.videoWidth) return;
-    g.drawImage(v, 0, 0, MW, MH);
-    const d = g.getImageData(0, 0, MW, MH).data;
-    const cur = new Uint8Array(MW * MH);
-    for (let i = 0, j = 0; i < cur.length; i++, j += 4) cur[i] = (d[j] * 3 + d[j + 1] * 6 + d[j + 2]) / 10;
-    let m = 0;
-    if (prev) {
-      let changed = 0, n = 0, rows = 0;
+    g.drawImage(v, 0, 0, cv.width, cv.height);
+    const d = g.getImageData(0, 0, cv.width, cv.height).data;
+    const sums = new Float32Array(MW * MH), cur = new Uint8Array(MW * MH);
+    for (let y = 0, j = 0; y < cv.height; y++) for (let x = 0; x < cv.width; x++, j += 4) sums[(y >> 2) * MW + (x >> 2)] += d[j] * 3 + d[j + 1] * 6 + d[j + 2];
+    for (let i = 0; i < cur.length; i++) cur[i] = sums[i] / (10 * SUB * SUB);
+    let m = 0, mask = null;
+    if (frames.length === LAG) {
+      const d = diffMask(cur, frames.shift());   // 약 0.2초 전 장면과 비교
+      mask = d.mask;
+      masks.push(mask);
+      if (masks.length > 12) masks.shift();
+      // 멀리 있는 사람은 작게 보인다 → 최근 움직임이 걸친 높이가 화면의 FAR_ROWS 에 못 미치면 크게 낮춰서 센다
+      let rows = 0;
       for (let y = 0; y < MH; y++) {
-        let inRow = 0;
-        for (let x = x0; x < x1; x++) { n++; if (Math.abs(cur[y * MW + x] - prev[y * MW + x]) > 24) inRow++; }
-        changed += inRow;
-        if (inRow >= 2) rows++;
+        let c = 0;
+        for (let x = X0; x < X1 && c < 2; x++) if (masks.some((k) => k[y * MW + x])) c++;
+        if (c >= 2) rows++;
       }
-      m = changed / n;
-      // 멀리 있는 사람은 화면에서 작게 보인다 → 움직임이 화면 높이의 1/4 에 못 미치면 크게 낮춰서 센다
-      m *= Math.min(1, (rows / MH) / FAR_ROWS) ** 2;
+      m = d.changed / (MH * (X1 - X0)) * Math.min(1, rows / MH / FAR_ROWS) ** 2;
     }
-    prev = cur;
+    frames.push(cur);
     const now = performance.now();
-    motionLog.push({ t: now, m });
+    motionLog.push({ t: now, m, f: cur, mask });
     while (motionLog.length && motionLog[0].t < now - 4000) motionLog.shift();
     shownM = Math.max(m, shownM * 0.85);
     $('#mlvl').style.width = Math.min(100, shownM / MOTION_MAX * 100) + '%';
@@ -433,11 +475,11 @@ async function start() {
           setTimeout(() => {   // 임팩트 직후 움직임까지 본 다음에 판단한다
             deciding = false;
             if (capturing) return;
-            const j = judgeSwing(at);
+            const j = judgeMotion(at);
             if (j.ok) capture(null, at);
-            else if (performance.now() - ignoredAt > 1500) {   // 소리는 났지만 스윙이 아니다 → 찍지 않는다
+            else if (performance.now() - ignoredAt > 1500) {   // 소리는 났지만 움직임이 없었다 → 찍지 않는다
               ignoredAt = performance.now();
-              status('건너뜀: ' + j.why);   // 왜 안 찍었는지 보여 준다
+              status(j.still ? `건너뜀: 소리만 남 (움직임 ${pct(j.m)} / 기준 ${pct(motionThr)})` : '건너뜀: 걷는 동작');
               const shownAt = ignoredAt;
               setTimeout(() => { if (ignoredAt === shownAt && $('#st').textContent.startsWith('건너뜀')) status('대기 중'); }, 6000);
             }
