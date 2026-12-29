@@ -507,74 +507,94 @@ async function start() {
     const saved = localStorage[CAM_KEY];
     // 아이폰에서는 저장해 둔 카메라나 세부 설정 때문에 카메라 열기가 답 없이 멈추는 경우가 있다.
     // 멈추거나 실패하면 점점 단순한 설정으로 다시 연다
-    const tries = [
-      ...(saved ? [{ video: { deviceId: { exact: saved }, ...VIDEO }, audio }] : []),
-      { video: rear, audio },
-      { video: { facingMode: 'environment' }, audio: true },
-      { video: true, audio: true },
-    ];
-    let stream, lastErr, usedSaved = false;
-    for (let i = 0; i < tries.length && !stream; i++) {
-      if (i) step(`카메라 다시 여는 중… (${i + 1}/${tries.length})`);
-      const p = navigator.mediaDevices.getUserMedia(tries[i]);
-      try {
-        stream = await within(p, i ? 8000 : 15000);   // 처음에는 '허용'을 누를 시간을 넉넉히 준다
-        usedSaved = !!saved && i === 0;
-      } catch (e) {
+    let stream, lastErr, usedSaved = false, micNote = '';
+    const t0 = Date.now();
+    let label = '';
+    const say = (text) => { label = text; step(text); };
+    const ticker = setInterval(() => { if (label) step(`${label} ${Math.round((Date.now() - t0) / 1000)}초`); }, 1000);
+    const open = async (c, ms) => {
+      const p = navigator.mediaDevices.getUserMedia(c);
+      try { return await within(p, ms); }
+      catch (e) {
         lastErr = e;
         p.then((late) => late.getTracks().forEach((t) => t.stop()), () => {});   // 뒤늦게 열리면 닫는다
-        if (e.name === 'NotAllowedError') break;   // 허용을 거절함 → 다시 시도해도 같다
-        if (saved && i === 0) localStorage.removeItem(CAM_KEY);
+        return null;
       }
-    }
+    };
+    try {
+      say('카메라·마이크 여는 중… (허용을 눌러 주세요)');
+      // 처음에는 '허용'을 누를 시간을 넉넉히 준다
+      stream = await open(saved ? { video: { deviceId: { exact: saved }, ...VIDEO }, audio } : { video: rear, audio }, 15000);
+      usedSaved = !!saved && !!stream;
+      if (!stream && saved) localStorage.removeItem(CAM_KEY);
+      if (!stream && !(lastErr && lastErr.name === 'NotAllowedError')) {
+        // 함께 열리지 않으면 카메라와 마이크를 따로 연다 — 어느 쪽이 막혔는지 알 수 있고, 마이크가 안 되어도 촬영은 된다
+        say('카메라만 따로 여는 중…');
+        let v = await open({ video: rear }, 8000);
+        if (!v && !(lastErr && lastErr.name === 'NotAllowedError')) v = await open({ video: true }, 8000);
+        if (v) {
+          say('마이크 여는 중…');
+          const verr = lastErr;
+          const m = await open({ audio: true }, 8000);
+          if (m) stream = new MediaStream([...v.getVideoTracks(), ...m.getAudioTracks()]);
+          else {
+            stream = v;
+            micNote = '마이크가 열리지 않아 이 폰은 소리를 못 듣습니다 — 다른 카메라가 감지하면 함께 찍힙니다 (' + (lastErr && lastErr.name !== 'Error' ? lastErr.name : '응답 없음') + ')';
+            lastErr = verr;
+          }
+        }
+      }
+    } finally { clearInterval(ticker); }
     if (!stream) {
       if (lastErr && lastErr.name === 'NotAllowedError') throw new Error('카메라·마이크 사용이 허용되지 않았습니다. 주소창의 사이트 설정에서 카메라와 마이크를 허용한 뒤 새로고침해 주세요.');
-      throw new Error('카메라가 열리지 않습니다. 이 브라우저의 다른 탭과 카메라 앱을 모두 닫고, 브라우저를 완전히 종료했다가 다시 열어 주세요. (' + ((lastErr && (lastErr.name || lastErr.message)) || '') + ')');
+      throw new Error('아이폰이 카메라를 열어 주지 않습니다. 핸드폰 전원을 껐다 켠 뒤 다시 해 보세요. (' + ((lastErr && (lastErr.name || lastErr.message)) || '') + ')');
     }
     clearTimeout(slow);
     mime = pickMime();
 
     // 소리 크기 측정
     step('마이크 준비 중…');
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    await within(ctx.resume(), 1500).catch(() => {});
-    document.addEventListener('pointerdown', () => { if (ctx.state !== 'running') ctx.resume(); });   // 못 켰으면 화면을 누를 때 다시 켠다
-    const an = ctx.createAnalyser();
-    an.fftSize = 2048;
-    ctx.createMediaStreamSource(new MediaStream(stream.getAudioTracks())).connect(an);
-    const buf = new Float32Array(an.fftSize);
-    let shown = 0;
-    setInterval(() => {
-      an.getFloatTimeDomainData(buf);
-      let peak = 0, loud = 0;
-      for (let i = 0; i < buf.length; i++) { const a = Math.abs(buf[i]); if (a > peak) peak = a; if (a >= 0.7) loud++; }
-      // 마이크가 받을 수 있는 최대치(1)에 닿는 소리끼리도 구분하도록, 큰 소리가 차지한 비율을 더한다
-      const level = peak + 2 * loud / buf.length;
-      shown = Math.max(level, shown * 0.9);
-      $('#lvl').style.width = Math.min(100, shown / LEVEL_MAX * 100) + '%';
-      $('#lvl').style.background = shown >= threshold ? '#ffd24a' : '#5fd38d';
-      if (level >= threshold && !capturing && performance.now() - lastDetect > REFRACT_MS) {
-        const at = performance.now();
-        lastSoundAt = at;
-        if (!motionOn) capture(null, at);
-        else if (!deciding) {
-          deciding = true;
-          setTimeout(() => {   // 임팩트 직후 움직임까지 본 다음에 판단한다
-            deciding = false;
-            if (capturing) return;
-            const j = judgeMotion(at);
-            if (j.ok) capture(null, at, j);
-            if (j.walk) tellWalk();   // 다른 카메라가 찍으려 하면 취소하도록 알린다
-            if (!j.ok && performance.now() - ignoredAt > 1500) {   // 소리만 났거나 걷는 중 → 찍지 않는다
-              ignoredAt = performance.now();
-              status(j.still ? `건너뜀: 소리만 남 (움직임 ${pct(j.m)} / 기준 ${pct(motionThr)})` : '건너뜀: 걷는 동작');
-              const shownAt = ignoredAt;
-              setTimeout(() => { if (ignoredAt === shownAt && $('#st').textContent.startsWith('건너뜀')) status('대기 중'); }, 6000);
-            }
-          }, DECIDE_MS);
+    if (stream.getAudioTracks().length) {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      await within(ctx.resume(), 1500).catch(() => {});
+      document.addEventListener('pointerdown', () => { if (ctx.state !== 'running') ctx.resume(); });   // 못 켰으면 화면을 누를 때 다시 켠다
+      const an = ctx.createAnalyser();
+      an.fftSize = 2048;
+      ctx.createMediaStreamSource(new MediaStream(stream.getAudioTracks())).connect(an);
+      const buf = new Float32Array(an.fftSize);
+      let shown = 0;
+      setInterval(() => {
+        an.getFloatTimeDomainData(buf);
+        let peak = 0, loud = 0;
+        for (let i = 0; i < buf.length; i++) { const a = Math.abs(buf[i]); if (a > peak) peak = a; if (a >= 0.7) loud++; }
+        // 마이크가 받을 수 있는 최대치(1)에 닿는 소리끼리도 구분하도록, 큰 소리가 차지한 비율을 더한다
+        const level = peak + 2 * loud / buf.length;
+        shown = Math.max(level, shown * 0.9);
+        $('#lvl').style.width = Math.min(100, shown / LEVEL_MAX * 100) + '%';
+        $('#lvl').style.background = shown >= threshold ? '#ffd24a' : '#5fd38d';
+        if (level >= threshold && !capturing && performance.now() - lastDetect > REFRACT_MS) {
+          const at = performance.now();
+          lastSoundAt = at;
+          if (!motionOn) capture(null, at);
+          else if (!deciding) {
+            deciding = true;
+            setTimeout(() => {   // 임팩트 직후 움직임까지 본 다음에 판단한다
+              deciding = false;
+              if (capturing) return;
+              const j = judgeMotion(at);
+              if (j.ok) capture(null, at, j);
+              if (j.walk) tellWalk();   // 다른 카메라가 찍으려 하면 취소하도록 알린다
+              if (!j.ok && performance.now() - ignoredAt > 1500) {   // 소리만 났거나 걷는 중 → 찍지 않는다
+                ignoredAt = performance.now();
+                status(j.still ? `건너뜀: 소리만 남 (움직임 ${pct(j.m)} / 기준 ${pct(motionThr)})` : '건너뜀: 걷는 동작');
+                const shownAt = ignoredAt;
+                setTimeout(() => { if (ignoredAt === shownAt && $('#st').textContent.startsWith('건너뜀')) status('대기 중'); }, 6000);
+              }
+            }, DECIDE_MS);
+          }
         }
-      }
-    }, 15);
+      }, 15);
+    }
 
     step('카메라 준비 중…');
     await within(useVideoTrack(stream.getVideoTracks()[0]), 8000);
@@ -594,6 +614,7 @@ async function start() {
       if (usedSaved && savedZoom) await within(setShownZoom(savedZoom), 6000);
       else if (!usedSaved && !(await within(applyDefaultZoom(DEFAULT_ZOOM), 10000))) status(zoomNote);
     } catch { status(zoomNote); }
+    if (micNote) status(micNote);
   } catch (e) {
     clearTimeout(slow);
     step('');
