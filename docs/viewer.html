@@ -154,9 +154,7 @@ function onData(conn, st, d) {
     for (const [c, s] of conns) if (c !== conn && s.role === d.role) { conns.delete(c); try { c.close(); } catch {} }
     showCams();
   } else if (d.t === 'trigger') {
-    trigger(conn, d);
-  } else if (d.t === 'walk') {
-    onWalk();
+    trigger(conn);
   } else if (d.t === 'clip') {
     st.rx = { meta: d, parts: [] };
   } else if (d.t === 'end' && st.rx) {
@@ -167,29 +165,13 @@ function onData(conn, st, d) {
 }
 
 // 촬영 신호: 한 대가 감지하면 모든 카메라가 같이 저장
-// 한 대는 스윙, 다른 한 대는 걷는 동작으로 봤다면 찍지 않는다 (스윙이 뚜렷하거나 손으로 누른 촬영은 그대로 둔다)
-const WALK_GAP = 1200;
-let lastWalk = 0, canCancel = false;
-const sendAll = (msg) => { for (const c of conns.keys()) if (c.open) c.send(msg); };
-function onWalk() {
-  lastWalk = Date.now();
-  if (canCancel && lastWalk - lastTrigger < WALK_GAP) cancelShot();
-}
-function cancelShot() {
-  canCancel = false;
-  lastTrigger = 0;
-  sendAll({ t: 'cancel', shotId: currentId });
-}
-function trigger(from, d) {
-  const now = Date.now(), weak = !!(d && d.auto && !d.sure);
+function trigger(from) {
+  const now = Date.now();
   if (now - lastTrigger > TRIGGER_GAP) {
     lastTrigger = now;
     currentId = now.toString(36);
-    canCancel = weak;
-    sendAll({ t: 'trigger', shotId: currentId, check: weak });
-    if (weak && now - lastWalk < WALK_GAP) cancelShot();
+    for (const c of conns.keys()) if (c.open) c.send({ t: 'trigger', shotId: currentId });
   } else if (from && from.open) {
-    if (!weak) canCancel = false;
     from.send({ t: 'trigger', shotId: currentId });
   }
 }
