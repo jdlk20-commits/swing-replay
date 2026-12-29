@@ -127,7 +127,7 @@ function openPeer() {
     if (e.type === 'unavailable-id') {
       // 새로고침 직후에는 이전 코드가 잠깐 남아 있을 수 있어 몇 번 더 시도한 뒤 새 코드를 쓴다
       peer.destroy();
-      if (++idRetry > 3) { code = newCode(); idRetry = 0; }
+      if (++idRetry > 20) { code = newCode(); idRetry = 0; }   // 코드가 바뀌면 핸드폰에서 다시 입력해야 하므로 40초쯤은 같은 코드로 버틴다
       setTimeout(openPeer, 2000);
     } else if (['network', 'server-error', 'socket-error', 'socket-closed'].includes(e.type)) {
       showNet(false, '인터넷 연결을 확인하세요');

@@ -260,9 +260,26 @@ let code, peer, conn, dialedAt = 0, sendQ = Promise.resolve();
 function status(t) { $('#st').textContent = t; }
 function showNet() {
   const ok = !!(conn && conn.open);
-  $('#net').textContent = ok ? '● 패드 연결됨' : '● 패드 연결 중';
+  if (ok) lostAt = 0; else if (!lostAt) lostAt = Date.now();
+  // 오래 안 붙으면 원인을 짐작해서 알려 준다 (눌러서 코드를 바꿀 수 있다)
+  const long = !ok && Date.now() - lostAt > 10000;
+  const why = netErr === 'peer-unavailable' ? `코드 ${code} 패드 없음 — 눌러서 코드 변경` : netErr ? '인터넷 연결 확인' : `코드 ${code} 연결 안 됨 — 눌러서 코드 변경`;
+  $('#net').textContent = ok ? `● 패드 연결됨 (${code})` : long ? '● ' + why : `● 패드 연결 중 (${code})`;
   $('#net').className = ok ? 'on' : '';
 }
+let lostAt = 0, netErr = '';
+// 연결 표시를 누르면 패드 코드를 다시 입력할 수 있다 (패드 코드가 바뀐 경우)
+$('#net').onclick = () => {
+  const v = (prompt('패드에 표시된 연결 코드 4자리', code) || '').trim();
+  if (!/^\d{4}$/.test(v) || v === code) return;
+  code = v;
+  localStorage.swingCode = code;
+  netErr = '';
+  lostAt = Date.now();
+  if (conn) { try { conn.close(); } catch {} conn = null; }
+  showNet();
+  dial();
+};
 
 /* ───────── 패드와 직접 연결 ───────── */
 function dial() {
@@ -273,15 +290,15 @@ function dial() {
   if (conn) { try { conn.close(); } catch {} }
   dialedAt = Date.now();
   const c = (conn = peer.connect(PREFIX + code, { reliable: true }));
-  c.on('open', () => { c.send({ t: 'hello', role }); showNet(); });
+  c.on('open', () => { netErr = ''; c.send({ t: 'hello', role }); showNet(); });
   c.on('data', (d) => { if (d && d.t === 'trigger') onTrigger(d.shotId, d.check); else if (d && d.t === 'cancel') onCancel(d.shotId); });
   c.on('close', showNet);
   c.on('error', showNet);
 }
 function connect() {
   peer = new Peer();
-  peer.on('open', dial);
-  peer.on('error', () => showNet());   // 패드를 못 찾으면 아래 주기 점검이 다시 시도
+  peer.on('open', () => { netErr = ''; dial(); });
+  peer.on('error', (e) => { netErr = e.type === 'peer-unavailable' ? e.type : ['network', 'server-error', 'socket-error', 'socket-closed', 'disconnected'].includes(e.type) ? 'net' : netErr; showNet(); });   // 패드를 못 찾으면 아래 주기 점검이 다시 시도
   setInterval(() => { showNet(); dial(); }, 3000);
 }
 
