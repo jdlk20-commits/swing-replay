@@ -60,6 +60,7 @@
   <div id="motionbox">
     <div class="row"><span style="flex:1">움직임이 있을 때만 촬영</span><button id="mtoggle"></button></div>
     <div class="meter"><div id="mlvl"></div><div id="mthr"></div></div>
+    <div id="posest" style="font-size:12px;opacity:.75;margin:2px 0"></div>
     <div class="row" id="msensrow"><span>움직임 민감</span><input id="msens" type="range" min="0.001" max="0.3" step="0.001"><span>둔감</span></div>
   </div>
   <div class="row"><span>카메라</span><select id="camsel"></select></div>
@@ -132,7 +133,98 @@ function judgeMotion(t) {
   const v = motionLog.filter((e) => e.t >= t - BEFORE_MS && e.t <= t + DECIDE_MS).map((e) => e.m).sort((a, b) => b - a);
   const m = v[NEED - 1] || 0;
   const still = m < motionThr;
-  return { ok: !still && !isWalking(t), still, m };
+  const p = still ? null : judgePose(t);            // 관절 인식이 되면 그걸로, 안 되면 예전 방식으로 걷기를 구분한다
+  const walk = !still && (p ? p.walk : isWalking(t));
+  return { ok: !still && !walk, still, m, p };
+}
+
+/* ───────── 관절 인식으로 걷기 구분 ─────────
+   사람의 어깨·엉덩이·발목 위치를 찾아서, 공 소리 직전 1.5초 동안
+   발(또는 엉덩이)이 옮겨 갔거나 몸 크기가 변했으면(다가옴·멀어짐) 걷는 것으로 본다.
+   스윙은 발이 제자리에 있고 몸 크기도 그대로다. 사람을 못 찾으면 찍는다. */
+const POSE_LIB = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const POSE_MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
+const FOOT_MOVE = 0.5, HIP_MOVE = 0.7;   // 몸통 길이의 몇 배를 옮겨 가면 걷기로 볼지 (발 / 엉덩이)
+const SIZE_CHANGE = 1.15;                // 몸 크기가 이 배율 이상 변하면 다가오거나 멀어지는 것
+let poseLog = [], poseOn = false;
+const showPose = (text) => { $('#posest').textContent = '관절 인식: ' + text; };
+const fmtPose = (p) => (p && !p.none ? ` [이동 ${p.move.toFixed(2)} 크기 ${p.size.toFixed(2)}]` : p ? ' [사람 못 찾음]' : ' [예전 방식]');
+function poseSample(lm, W, H, t) {
+  const P = (i) => ({ x: lm[i].x * W, y: lm[i].y * H, v: lm[i].visibility ?? 1 });
+  const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+  const s1 = P(11), s2 = P(12), h1 = P(23), h2 = P(24), a1 = P(27), a2 = P(28);
+  if (Math.min(s1.v, s2.v, h1.v, h2.v) < 0.5) return { t };
+  const sh = mid(s1, s2), hip = mid(h1, h2);
+  const torso = Math.hypot(sh.x - hip.x, sh.y - hip.y);
+  if (torso < H * 0.03) return { t };
+  const o = { t, hip, torso, near: Math.hypot(s1.x - s2.x, s1.y - s2.y) / W };
+  if (Math.min(a1.v, a2.v) >= 0.5) { o.foot = mid(a1, a2); o.leg = Math.hypot(o.foot.x - hip.x, o.foot.y - hip.y); }
+  return o;
+}
+function judgePose(t) {
+  if (!poseOn) return null;
+  const med = (a) => { const b = [...a].sort((x, y) => x - y); return b[b.length >> 1]; };
+  const pick = (a, b) => poseLog.filter((e) => e.hip && e.t >= t + a && e.t <= t + b);
+  const all = pick(-1500, DECIDE_MS), first = pick(-1500, -800), last = pick(-450, DECIDE_MS);
+  if (all.length < 4 || !first.length || !last.length) return { none: true, walk: false };
+  const unit = med(all.map((e) => e.torso));
+  const gap = (key) => {
+    const a = first.filter((e) => e[key]), b = last.filter((e) => e[key]);
+    if (!a.length || !b.length) return null;
+    return Math.hypot(med(b.map((e) => e[key].x)) - med(a.map((e) => e[key].x)), med(b.map((e) => e[key].y)) - med(a.map((e) => e[key].y))) / unit;
+  };
+  const foot = gap('foot'), hip = gap('hip');
+  // 몸 크기: 발목이 보이면 어깨~발목, 아니면 몸통 길이
+  const len = (e) => (e.leg ? e.torso + e.leg : 0);
+  const bothLegs = first.some(len) && last.some(len);
+  const sz = (arr) => med(bothLegs ? arr.filter(len).map(len) : arr.map((e) => e.torso));
+  const ratio = sz(last) / sz(first), size = Math.max(ratio, 1 / ratio);
+  const near = foot === null && med(all.map((e) => e.near)) >= 0.45;   // 발이 안 보일 만큼 카메라 코앞
+  const walk = near || size >= SIZE_CHANGE || (foot !== null ? foot >= FOOT_MOVE : hip >= HIP_MOVE);
+  return { walk, move: foot !== null ? foot : hip, size };
+}
+async function startPose() {
+  showPose('준비 중…');
+  try {
+    const { FilesetResolver, PoseLandmarker } = await import(POSE_LIB + '/vision_bundle.mjs');
+    const files = await FilesetResolver.forVisionTasks(POSE_LIB + '/wasm');
+    const make = (delegate) => PoseLandmarker.createFromOptions(files, { baseOptions: { modelAssetPath: POSE_MODEL, delegate }, runningMode: 'VIDEO', numPoses: 1 });
+    let lm, gpu = true;
+    try { lm = await make('GPU'); } catch { gpu = false; lm = await make('CPU'); }
+    let fails = 0, lastTs = 0;
+    const loop = async () => {
+      const v = $('#pv');
+      let cost = 0;
+      if (motionOn && v.readyState >= 2 && v.videoWidth && document.visibilityState === 'visible') {
+        const t = performance.now();
+        try {
+          const ts = Math.max(lastTs + 1, Math.round(t));
+          lastTs = ts;
+          const r = lm.detectForVideo(v, ts);
+          const s = r.landmarks && r.landmarks[0] ? poseSample(r.landmarks[0], v.videoWidth, v.videoHeight, t) : { t };
+          poseLog.push(s);
+          while (poseLog.length && poseLog[0].t < t - 4000) poseLog.shift();
+          fails = 0;
+          poseOn = true;
+          showPose(s.hip ? (s.foot ? '사람 보임 ●' : '사람 보임 (발은 안 보임)') : '사람 없음');
+        } catch (e) {
+          if (++fails >= 5) {
+            if (!gpu) throw e;
+            gpu = false; fails = 0; poseOn = false;   // 그래픽 가속이 안 되는 폰 → 일반 방식으로 다시
+            try { lm.close(); } catch {}
+            lm = await make('CPU');
+          }
+        }
+        cost = performance.now() - t;
+      }
+      setTimeout(() => loop().catch(fail), Math.max(100, cost * 2.5));   // 폰에 무리가 가지 않게 쉬어 가며 본다
+    };
+    const fail = () => { poseOn = false; showPose('안 됨 — 예전 방식으로 걷기 구분'); };
+    loop().catch(fail);
+  } catch (e) {
+    poseOn = false;
+    showPose('안 됨 — 예전 방식으로 걷기 구분');
+  }
 }
 // 걷기(다가오기·멀어지기·지나가기) 구분. 걷기가 뚜렷할 때만 true — 애매하면 찍는다
 //  계속 걷는 중: 다리 쪽이 쉬지 않고 움직인다 (스윙은 어드레스나 백스윙 꼭대기에서 멈추는 순간이 있다)
@@ -328,7 +420,7 @@ function onTrigger(shotId) {
 }
 
 // at: 공 소리가 난 시각. 패드 신호로 찍을 때는 내가 방금 들은 소리가 있으면 그 시각을 임팩트로 쓴다
-function capture(remoteId, at) {
+function capture(remoteId, at, judged) {
   if (capturing || !recs.length) return;
   capturing = true;
   const now = performance.now();
@@ -349,7 +441,7 @@ function capture(remoteId, at) {
       const meta = { shotId: c.id || 'x' + Date.now().toString(36), role, impact: Math.round(c.impactAt - r.startedAt), mime: blob.type.split(';')[0] };
       status('전송 중…');
       sendQ = sendQ.then(() => sendClip(blob, meta))
-        .then(() => status(`전송 완료 (${(blob.size / 1e6).toFixed(1)}MB) · 대기 중`))
+        .then(() => status(`전송 완료 (${(blob.size / 1e6).toFixed(1)}MB) · 대기 중${judged ? fmtPose(judged.p) : ''}`))
         .catch(() => status('전송 실패 — 패드 연결 확인'));
     };
     r.rec.stop();
@@ -520,7 +612,7 @@ async function start() {
       await within(ctx.resume(), 1500).catch(() => {});
       document.addEventListener('pointerdown', () => { if (ctx.state !== 'running') ctx.resume(); });   // 못 켰으면 화면을 누를 때 다시 켠다
       const an = ctx.createAnalyser();
-      an.fftSize = 2048;
+      an.fftSize = 8192;   // 관절 인식 때문에 잠깐 늦게 확인해도 짧은 공 소리를 놓치지 않게 넉넉히 듣는다
       ctx.createMediaStreamSource(new MediaStream(stream.getAudioTracks())).connect(an);
       const buf = new Float32Array(an.fftSize);
       let shown = 0;
@@ -529,7 +621,7 @@ async function start() {
         let peak = 0, loud = 0;
         for (let i = 0; i < buf.length; i++) { const a = Math.abs(buf[i]); if (a > peak) peak = a; if (a >= 0.7) loud++; }
         // 마이크가 받을 수 있는 최대치(1)에 닿는 소리끼리도 구분하도록, 큰 소리가 차지한 비율을 더한다
-        const level = peak + 2 * loud / buf.length;
+        const level = peak + 2 * Math.min(1, loud / 2048);
         shown = Math.max(level, shown * 0.9);
         $('#lvl').style.width = Math.min(100, shown / LEVEL_MAX * 100) + '%';
         $('#lvl').style.background = shown >= threshold ? '#ffd24a' : '#5fd38d';
@@ -546,7 +638,7 @@ async function start() {
               if (j.ok) capture(null, at, j);
               if (!j.ok && performance.now() - ignoredAt > 1500) {   // 소리만 났거나 걷는 중 → 찍지 않는다
                 ignoredAt = performance.now();
-                status(j.still ? `건너뜀: 소리만 남 (움직임 ${pct(j.m)} / 기준 ${pct(motionThr)})` : '건너뜀: 걷는 동작');
+                status(j.still ? `건너뜀: 소리만 남 (움직임 ${pct(j.m)} / 기준 ${pct(motionThr)})` : '건너뜀: 걷는 동작' + fmtPose(j.p));
                 const shownAt = ignoredAt;
                 setTimeout(() => { if (ignoredAt === shownAt && $('#st').textContent.startsWith('건너뜀')) status('대기 중'); }, 6000);
               }
@@ -560,6 +652,7 @@ async function start() {
     await within(useVideoTrack(stream.getVideoTracks()[0]), 8000);
     setInterval(tick, 250);
     startMotion();
+    startPose();
 
     step('');
     $('#startwrap').style.display = 'none';
