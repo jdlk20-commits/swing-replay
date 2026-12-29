@@ -72,6 +72,7 @@
   <input id="codein" inputmode="numeric" maxlength="4" placeholder="0000">
   <button id="start">카메라 시작</button>
   <div style="color:#9db3a6">뒷면 카메라가 나를 향하게 세워 두세요.<br>움직임과 공 맞는 소리가 함께 잡히면 자동으로 저장됩니다.</div>
+  <div id="step" style="color:#ffd24a"></div>
   <div id="err"></div>
 </div>
 
@@ -486,12 +487,20 @@ async function applyDefaultZoom(shown) {
   return await setShownZoom(shown);
 }
 
+// 시작 과정의 어느 단계도 화면을 붙잡아 두지 못하게, 오래 걸리면 넘어간다
+const within = (p, ms) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error('시간 초과')), ms))]);
+const step = (t) => { $('#step').textContent = t; };
+let starting = false;
 async function start() {
+  if (starting) return;
   $('#err').textContent = '';
   code = $('#codein').value.trim();
   if (!/^\d{4}$/.test(code)) { $('#err').textContent = '패드에 보이는 연결 코드 4자리를 입력하세요.'; return; }
   localStorage.swingCode = code;
+  starting = true;
+  const slow = setTimeout(() => step('카메라가 열리지 않습니다 — 허용을 눌렀는지, 다른 앱이나 탭이 카메라를 쓰고 있지 않은지 확인한 뒤 새로고침해 주세요'), 12000);
   try {
+    step('카메라·마이크 여는 중… (허용을 눌러 주세요)');
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('카메라를 쓸 수 없습니다. 주소가 https:// 로 시작하는지 확인하세요.');
     const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
     const rear = { facingMode: { ideal: 'environment' }, ...VIDEO };   // 기본은 뒷면 카메라
@@ -503,11 +512,14 @@ async function start() {
       if (!saved) throw e;
       stream = await navigator.mediaDevices.getUserMedia({ video: rear, audio });
     }
+    clearTimeout(slow);
     mime = pickMime();
 
     // 소리 크기 측정
+    step('마이크 준비 중…');
     const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    await ctx.resume();
+    await within(ctx.resume(), 1500).catch(() => {});
+    document.addEventListener('pointerdown', () => { if (ctx.state !== 'running') ctx.resume(); });   // 못 켰으면 화면을 누를 때 다시 켠다
     const an = ctx.createAnalyser();
     an.fftSize = 2048;
     ctx.createMediaStreamSource(new MediaStream(stream.getAudioTracks())).connect(an);
@@ -545,20 +557,28 @@ async function start() {
       }
     }, 15);
 
-    await useVideoTrack(stream.getVideoTracks()[0]);
-    let zoomNote = '';
-    const savedZoom = +localStorage[ZOOM_KEY];
-    if (saved && savedZoom) await setShownZoom(savedZoom);
-    else if (!saved && !(await applyDefaultZoom(DEFAULT_ZOOM))) zoomNote = `이 폰은 ${DEFAULT_ZOOM}x 자동 설정이 안 됩니다 — 아래 카메라 목록에서 골라 주세요`;
+    step('카메라 준비 중…');
+    await within(useVideoTrack(stream.getVideoTracks()[0]), 8000);
     setInterval(tick, 250);
     startMotion();
 
+    step('');
     $('#startwrap').style.display = 'none';
     $('#bot').style.display = 'flex';
     keepAwake();
     connect();
-    if (zoomNote) status(zoomNote);
+
+    // 화각(줌) 맞추기는 화면이 넘어간 뒤에 한다 — 여기서 막혀도 촬영은 된다
+    const zoomNote = `이 폰은 ${DEFAULT_ZOOM}x 자동 설정이 안 됩니다 — 아래 카메라 목록에서 골라 주세요`;
+    const savedZoom = +localStorage[ZOOM_KEY];
+    try {
+      if (saved && savedZoom) await within(setShownZoom(savedZoom), 6000);
+      else if (!saved && !(await within(applyDefaultZoom(DEFAULT_ZOOM), 10000))) status(zoomNote);
+    } catch { status(zoomNote); }
   } catch (e) {
+    clearTimeout(slow);
+    step('');
+    starting = false;
     $('#err').textContent = '시작 실패: ' + (e.message || e.name);
   }
 }
